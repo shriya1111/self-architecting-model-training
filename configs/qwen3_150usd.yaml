@@ -30,9 +30,15 @@ runner:
   bench_limits: {arc_easy: 500, hellaswag: 500, piqa: 500, mmlu: 570, gsm8k: 250}
 
 architect:
-  kind: external
-  model: deepseek/deepseek-v3.2
-  max_cost_per_call: 0.05
+  # Open-weight model served with vLLM on Modal (no third-party LLM API).
+  # Billed to the $4 architect pot: wall-clock time (incl. cold start) x gpu_per_hour.
+  kind: modal
+  model: Qwen/Qwen3-14B
+  gpu: L40S
+  gpu_per_hour: 1.95          # PLACEHOLDER: check Modal's current pricing
+  max_cost_per_call: 0.30     # reservation per call; ~9 min of L40S time
+  temperature: 0.7
+  max_tokens: 4096
 
 search:
   ckpt_root: /vol/checkpoints

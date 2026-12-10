@@ -6,7 +6,6 @@ datasets
 pydantic>=2
 pyyaml
 numpy
-requests
 networkx
 pytest
 modal

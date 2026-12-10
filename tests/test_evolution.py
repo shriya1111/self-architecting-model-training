@@ -205,3 +205,27 @@ def test_visualization_stamp(smoke_run, tmp_path):
     out = render(a, tmp_path / "measured.html")
     text = out.read_text()
     assert STAMP not in text and "runs:" in text
+
+
+def test_modal_architect_bills_ledger_and_parses(tmp_path):
+    """The Modal-hosted architect is billed by wall time to the architect pot (fake backend, no network)."""
+    from architect.external_controller import ModalArchitect
+    from experiments.budget import Ledger
+    led = Ledger(tmp_path / "l.sqlite")
+    led.init_pots()
+    seen = {}
+
+    def fake_backend(messages, temperature, max_tokens):
+        seen["messages"] = messages
+        return ('<think>reasoning</think>```json\n{"proposals": [{"kind": "modify", "ops": '
+                '[{"op": "add_skip", "src": "block_0", "dst": "block_2"}], "predicted_val_loss_delta": -0.01}]}\n```')
+
+    arch = ModalArchitect(led, model="Qwen/Qwen3-14B", gpu_per_hour=2.0, max_cost_per_call=0.3, backend=fake_backend)
+    a = Archive(tmp_path / "a.jsonl")
+    parent = _cand("root", [], tiny_spec(), status="root", branch=None)
+    a.put(parent)
+    props = arch.propose(parent, a, {}, {"lessons": []}, 1)
+    assert props[0].kind == "modify" and props[0].ops[0]["op"] == "add_skip"
+    assert "operations" in seen["messages"][1]["content"]
+    rep = led.report()["pots"]["architect_api"]
+    assert rep["reserved"] == 0 and 0 <= rep["spent"] < 0.3

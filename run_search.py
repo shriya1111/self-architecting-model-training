@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 import yaml
 
-from architect.external_controller import ExternalArchitect, ScriptedArchitect
+from architect.external_controller import ModalArchitect, ScriptedArchitect
 from evolution.archive import Archive
 from experiments.budget import CostModel, Ledger
 from experiments.candidate_runner import LocalExecutor, RunnerEnv, save_checkpoint
@@ -82,8 +82,10 @@ def build(cfg_path: str):
         from modal_app import ModalExecutor
         ex = ModalExecutor(env, gpu=c["gpu"])
     a = cfg["architect"]
-    if a["kind"] == "external":
-        architect = ExternalArchitect(ledger, model=a.get("model"), max_cost_per_call=a.get("max_cost_per_call", 0.05))
+    if a["kind"] == "modal":
+        architect = ModalArchitect(ledger, model=a["model"], gpu=a.get("gpu", "L40S"),
+                                   gpu_per_hour=a["gpu_per_hour"], max_cost_per_call=a.get("max_cost_per_call", 0.30),
+                                   temperature=a.get("temperature", 0.7), max_tokens=a.get("max_tokens", 4096))
     else:
         architect = ScriptedArchitect(a.get("script") or default_script())
     scfg = SearchConfig(**{"flops_seq_len": cfg["runner"].get("train", {}).get("seq_len", 1024), **cfg["search"]})

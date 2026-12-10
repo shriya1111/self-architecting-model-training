@@ -1,6 +1,6 @@
 # Self-Evolving Neural Architecture ($150 budget)
 
-A pretrained **Qwen3-0.6B-Base** whose architecture changes through experiments. A branching evolutionary search, modelled on ShinkaEvolve, tries changes to dimensions, neurons, layers, loops, weight sharing and connectivity. Activation functions never change. An external LLM proposes each change. An independent evaluator then:
+A pretrained **Qwen3-0.6B-Base** whose architecture changes through experiments. A branching evolutionary search, modelled on ShinkaEvolve, tries changes to dimensions, neurons, layers, loops, weight sharing and connectivity. Activation functions never change. An open-weight LLM (default Qwen3-14B, served with vLLM on Modal) proposes each change; no third-party LLM API is used. An independent evaluator then:
 
 1. migrates the weights into the new architecture;
 2. heals the model with short continued pretraining;
@@ -19,7 +19,7 @@ The best architecture is frozen, consolidated, and compared against a fixed-arch
 | Graph engine (independent widths, block types, merges, projections, sharing, bounded loops, KV cache) | done; rebuilds Qwen3-0.6B with **identical logits** (max diff 0.0) |
 | Weight migration (exact / approximate / retrain labels, optimizer-state transfer) | done |
 | Budget ledger (atomic reservations, protected pots, runtime caps, [FIX 1] sizing) | done |
-| Archive, lineage, parent selection, novelty, crossover, architect (OpenRouter) | done |
+| Archive, lineage, parent selection, novelty, crossover, architect (vLLM on Modal) | done; not run (needs your Modal token) |
 | Progressive evaluation T0–T4, cached controls, A/B/C records, lineage HTML | done |
 | CPU smoke run of the whole pipeline | passes (results are mock: stamped *hypothetical*) |
 | Data preparation | code done; the code-data source needs a decision (see below) |
@@ -41,7 +41,7 @@ Checks on the real Qwen3-0.6B weights (CPU, free):
 model/          spec (YAML/JSON), graph validator + cost estimate, graph model, primitives, Qwen import
 migration/      width (MLP + hidden), layer/loop/sharing/connectivity, generic transfer, optimizer state
 telemetry/      lightweight per-block / per-loop statistics
-architect/      external LLM controller (OpenRouter), proposal schema + T0 validation
+architect/      architect controller (open-weight LLM on Modal), proposal schema + T0 validation
 evolution/      append-only hash-chained archive, lineage, parent selection, mutation ops, crossover
 experiments/    budget ledger, job runner (local / Modal), progressive evaluation (all stages)
 training/       continued-pretraining loop (chunked CE, fixed data order, runtime cap, optional distillation)
@@ -92,7 +92,8 @@ After setup and calibration, run the remaining stages in this order, inspecting 
 
 1. **Code data.** `bigcode/the-stack-smol` is gated: it needs a Hugging Face token with its terms accepted. The alternative is to choose another permissively licensed code source in `configs/data.yaml`.
 2. **GPU and rates.** The hourly rates in `configs/qwen3_150usd.yaml` are placeholders. Set them from Modal's current pricing; calibration then measures throughput and resizes every token budget.
-3. **Modal token.** Needed for the `setup` and `calibrate` stages.
+3. **Modal token.** Needed for the `setup` and `calibrate` stages, and for the architect.
+4. **Architect model.** Default `Qwen/Qwen3-14B` on one L40S. Each call is billed to the $4 architect pot as wall-clock GPU time, including the cold start that loads the model, so roughly 10–25 calls fit. A larger model gives better proposals but costs more per call.
 
 ## Deviations from the plan
 

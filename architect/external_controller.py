@@ -1,4 +1,8 @@
-"""External architect: a fixed, inexpensive LLM reached through OpenRouter.
+"""External architect: a fixed open-weight LLM served with vLLM on a Modal GPU.
+
+No third-party LLM API is used. Each call runs on Modal and is billed to the
+ledger's `architect_api` pot as wall-clock time (including cold start) x the
+configured GPU rate.
 
 The architect only receives read-only summaries and returns structured JSON
 proposals. It has no access to evaluation data, acceptance criteria, budgets,
@@ -7,10 +11,9 @@ execution permissions or the experiment archive itself.
 from __future__ import annotations
 
 import json
-import os
-from typing import Optional, Protocol
+import time
+from typing import Callable, Optional, Protocol
 
-import requests
 import yaml
 
 from evolution.archive import Archive, Candidate
@@ -19,8 +22,7 @@ from experiments.budget import BudgetError, Ledger
 from model.architecture_spec import ArchitectureSpec
 from .proposal_validator import Proposal
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "deepseek/deepseek-v3.2"
+DEFAULT_MODEL = "Qwen/Qwen3-14B"   # fits one 48 GB GPU in bf16; set in the config
 
 SYSTEM_PROMPT = """You are the architecture designer in a budget-limited research project.
 A pretrained Qwen3-0.6B-Base language model is represented as a graph of residual blocks.
@@ -89,11 +91,20 @@ class Architect(Protocol):
                 n: int) -> list[Proposal]: ...
 
 
-class ExternalArchitect:
-    def __init__(self, ledger: Optional[Ledger] = None, model: str = DEFAULT_MODEL,
-                 max_cost_per_call: float = 0.05, temperature: float = 0.7, timeout: int = 180):
-        self.ledger, self.model = ledger, model
-        self.max_cost_per_call, self.temperature, self.timeout = max_cost_per_call, temperature, timeout
+class ModalArchitect:
+    """Architect served on Modal (modal_app.ArchitectLLM).
+
+    `backend(messages, temperature, max_tokens) -> str` can be injected for tests;
+    by default the Modal class is called.
+    """
+
+    def __init__(self, ledger: Optional[Ledger] = None, model: str = DEFAULT_MODEL, gpu: str = "L40S",
+                 gpu_per_hour: float = 1.95, max_cost_per_call: float = 0.30, temperature: float = 0.7,
+                 max_tokens: int = 4096, backend: Optional[Callable] = None):
+        self.ledger, self.model, self.gpu = ledger, model, gpu
+        self.gpu_per_hour, self.max_cost_per_call = gpu_per_hour, max_cost_per_call
+        self.temperature, self.max_tokens = temperature, max_tokens
+        self.backend = backend
         self.log: list[dict] = []
 
     def build_messages(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int):
@@ -116,43 +127,48 @@ class ExternalArchitect:
         return [{"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(user, default=str, indent=1)}]
 
-    def _call(self, messages) -> tuple[str, float]:
-        headers = {"Content-Type": "application/json"}
-        key = os.environ.get("OPENROUTER_API_KEY")
-        if key:
-            headers["Authorization"] = f"Bearer {key}"  # otherwise injected by the environment proxy
-        body = {"model": self.model, "messages": messages, "temperature": self.temperature,
-                "response_format": {"type": "json_object"}, "usage": {"include": True}}
-        r = requests.post(OPENROUTER_URL, headers=headers, json=body, timeout=self.timeout)
-        r.raise_for_status()
-        data = r.json()
-        cost = float((data.get("usage") or {}).get("cost") or 0.0)
-        return data["choices"][0]["message"]["content"], cost
+    def _call(self, messages) -> str:
+        if self.backend is not None:
+            return self.backend(messages, self.temperature, self.max_tokens)
+        from modal_app import architect_generate
+        return architect_generate(messages, model=self.model, gpu=self.gpu, temperature=self.temperature,
+                                  max_tokens=self.max_tokens,
+                                  timeout=int(self.max_cost_per_call / self.gpu_per_hour * 3600))
 
     def propose(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict,
                 n: int = 2) -> list[Proposal]:
         res = None
         if self.ledger is not None:
-            res = self.ledger.reserve("architect_api", f"architect/{parent.id}", self.max_cost_per_call)
+            res = self.ledger.reserve("architect_api", f"architect/{parent.id}", self.max_cost_per_call,
+                                      self.gpu_per_hour)
+        t0 = time.time()
         try:
-            text, cost = self._call(self.build_messages(parent, archive, telemetry, context, n))
+            text = self._call(self.build_messages(parent, archive, telemetry, context, n))
         except Exception:
             if res is not None:
-                self.ledger.settle(res.id, 0.0, {"api": 0.0}, failed=True)
+                cost = (time.time() - t0) / 3600 * self.gpu_per_hour
+                self.ledger.settle(res.id, cost, {"gpu": cost}, failed=True)
             raise
+        cost = (time.time() - t0) / 3600 * self.gpu_per_hour
         if res is not None:
-            self.ledger.settle(res.id, cost, {"api": cost})
+            self.ledger.settle(res.id, cost, {"gpu": cost})
         self.log.append({"parent": parent.id, "cost": cost, "response": text})
         return parse_proposals(text, parent.id)
 
 
 def parse_proposals(text: str, default_parent: str) -> list[Proposal]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        text = text[text.find("{"):]
+    import re
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()  # open models may emit reasoning
+    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+    if starts:  # tolerate code fences or prose around the JSON
+        a = min(starts)
+        b = max(text.rfind("}"), text.rfind("]"))
+        text = text[a:b + 1]
     data = json.loads(text)
-    items = data.get("proposals", data if isinstance(data, list) else [data])
+    if isinstance(data, list):
+        items = data
+    else:
+        items = data.get("proposals", [data])
     out = []
     for it in items:
         it.setdefault("parent", default_parent)
