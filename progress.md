@@ -11,7 +11,11 @@ What has been done on the self-evolving architecture project, step by step, with
 | Interrupted full data build (failed, settled) | $0.0296 |
 | Full data build (CPU container, 10.3 min) | $0.1353 |
 | Calibration: GPU benchmarks, root evaluation, 3 noise runs | $0.4745 |
-| **Total** | **$0.6710 of $150** |
+| Diagnosis: learning-rate sweep and noise at the new rate | $0.6427 |
+| Architect weights download (CPU, 27.5 GiB) | $0.0300 |
+| Exploration: 4 starting experiments and their controls | $1.8290 |
+| Interrupted architect call (settled at its full $0.40 cap) | $0.4000 |
+| **Total** | **$3.572 of $150** |
 
 By cost type: GPU $0.419, CPU $0.104, RAM $0.119, failed runs $0.030. Storage on the volume: 5.0 GB of data. It is tracked but not charged, because the storage price isn't set.
 
@@ -134,8 +138,49 @@ Your rules for exploration, and how each one is implemented (commit after `38038
 
 **Prices** are now all confirmed by you: CPU $0.0000131 per physical core-second, RAM $0.00000222 per GiB-second, storage $0.09 per GiB-month with 1 TiB free.
 
-## 11. Next: diagnose, then exploration
+## 11. Diagnosis: why the loss went up — $0.6427
 
-To run on Modal once the update is applied on the MacBook:
-1. `--stage diagnose`, about $0.6–0.9 from the calibration pot
-2. `--stage explore`
+The cause was the **learning rate**, not a pipeline bug.
+
+| Learning rate | Validation loss after 250k / 500k / 1M tokens |
+|---|---|
+| 0 (pipeline check) | 2.3989 / 2.3989 / 2.3989, identical to the original model |
+| 5e-5 (old default) | 2.4256 / 2.4303 / 2.4290, worse |
+| 2e-5 | 2.3963 / 2.3919 / 2.3908 |
+| **1e-5 (selected)** | **2.3927 / 2.3887 / 2.3843, better than the original** |
+| 3e-6 | 2.3970 / 2.3950 / 2.3909 |
+
+- **Pipeline check:** at learning rate 0 the model reproduces the original loss to 4 decimal places. So data loading, the training step and evaluation are consistent.
+- **Learning rate:** 5e-5 was too high for continued training of this pretrained model. **1e-5** is now used for every candidate, control and the baseline.
+- **Noise at 1e-5:** three seeds gave 2.3847, 2.3833 and 2.3894. Standard deviation 0.0026, so 2σ = 0.0052.
+- **Screening threshold:** set to **0.0038** as you instructed. That's below 2σ of the re-measured noise, so a promoted candidate also has to beat its own control on all 3 seeds before it counts as an improvement.
+
+## 12. Exploration: the four starting experiments — $1.829
+
+Gap = candidate loss minus its control's loss (negative is better). "vs original" = candidate loss minus the original Qwen3's loss. Matched compute means the control was trained on as many tokens as the candidate's FLOPs would buy.
+
+| Candidate | Change | Params | FLOPs/token | Gap A | Gap B | Gap C | Gap B, matched compute | vs original at C | Cost | Decision |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cand_000 | MLP width moved from outer to middle layers | 596.0M | 1.31 G | +0.138 | +0.093 | — | +0.093 | — | $0.13 | rejected at T1 |
+| cand_001 | extra identity block after block 13 | 611.8M | 1.35 G | 0.000 | +0.0002 | +0.0001 | +0.0002 | −0.024 | $0.46 | rejected at C |
+| cand_002 | 2× shared-weight loop over blocks 12–15 | 596.0M | 1.45 G | +0.084 | +0.038 | — | +0.038 | — | $0.16 | rejected at T1 |
+| cand_003 | hidden width 1024→1280 in blocks 10–17 | 630.1M | 1.38 G | +0.0002 | +0.0002 | +0.0003 | +0.0003 | −0.023 | $0.43 | rejected at C |
+
+- **What this shows:**
+  - The two exact changes (cand_001 and cand_003) start identical to the original and stay level with their controls through 6M tokens. Their new parameters barely move at learning rate 1e-5.
+  - The two approximate changes (cand_000 and cand_002) start well behind and only partly recover.
+  - Both exact changes beat the *original* model by about 0.024, but so does the unchanged control trained on the same tokens. That gain comes from training, not from the architecture.
+- **Throughput:** 25,000–28,000 tokens/s on the H100. Retention loss at B was 2.716–2.815 against 2.722 for the original.
+- **Checkpoints:** all four candidates' weights are kept on the volume.
+- **Branches:** cand_001, cand_002 and cand_003 stay active (the best three); cand_000 is closed.
+
+## 13. Interrupted architect call — $0.40
+
+- The first architect call ran inside a command that hit the MacBook's 10-minute limit, so the local process ended while the call's $0.40 reservation was open.
+- The container stopped by itself 10 seconds after finishing. Its exact run time is unknown, so the call was settled at its full $0.40 cap, keeping the budget strict.
+- **Fix** (commit `3f5d84e`): architect calls are now launched detached and journaled like training jobs. A paused stage reattaches to the same call, with one reservation and one charge.
+
+## 14. Next
+
+- Apply `3f5d84e` on the MacBook, then continue exploration with architect-driven evolution cycles.
+- Remaining: $33.17 in the exploration pot and $3.57 in the architect pot.
