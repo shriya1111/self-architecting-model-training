@@ -68,4 +68,5 @@ def synthetic_corpus(dir_: str | Path, vocab: int, n_train: int = 200_000, n_eva
         p = dir_ / f"{split}.bin"
         write_tokens(p, gen(n, seed * 10 + s), {"synthetic": True, "split": split})
         paths[split] = p
+    (dir_ / "data_fingerprint.txt").write_text(f"synthetic-v{vocab}-s{seed}-n{n_train}\n")
     return paths

@@ -100,11 +100,13 @@ class ModalArchitect:
 
     def __init__(self, ledger: Optional[Ledger] = None, model: str = DEFAULT_MODEL, gpu: str = "L40S",
                  gpu_per_hour: float = 1.95, max_cost_per_call: float = 0.30, temperature: float = 0.7,
-                 max_tokens: int = 4096, backend: Optional[Callable] = None):
+                 max_tokens: int = 4096, backend: Optional[Callable] = None, idle_billing_s: float = 120.0):
         self.ledger, self.model, self.gpu = ledger, model, gpu
         self.gpu_per_hour, self.max_cost_per_call = gpu_per_hour, max_cost_per_call
         self.temperature, self.max_tokens = temperature, max_tokens
         self.backend = backend
+        # the container stays warm after a call (scaledown window) and that idle time is billed
+        self.idle_billing_s = idle_billing_s if backend is None else 0.0
         self.log: list[dict] = []
 
     def build_messages(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int):
@@ -146,10 +148,10 @@ class ModalArchitect:
             text = self._call(self.build_messages(parent, archive, telemetry, context, n))
         except Exception:
             if res is not None:
-                cost = (time.time() - t0) / 3600 * self.gpu_per_hour
+                cost = (time.time() - t0 + self.idle_billing_s) / 3600 * self.gpu_per_hour
                 self.ledger.settle(res.id, cost, {"gpu": cost}, failed=True)
             raise
-        cost = (time.time() - t0) / 3600 * self.gpu_per_hour
+        cost = (time.time() - t0 + self.idle_billing_s) / 3600 * self.gpu_per_hour
         if res is not None:
             self.ledger.settle(res.id, cost, {"gpu": cost})
         self.log.append({"parent": parent.id, "cost": cost, "response": text})

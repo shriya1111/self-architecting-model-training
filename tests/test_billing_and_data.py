@@ -1,0 +1,136 @@
+"""GPU selection by tokens per dollar, full-cost billing, state restore and the data lock."""
+import pytest
+
+from data_pipeline.prepare import active_sources
+from evolution.archive import Archive, Candidate
+from experiments.budget import CostModel, Ledger
+from experiments.progressive_evaluation import DataMismatchError, Search, SearchConfig
+from tests.conftest import tiny_spec
+
+
+class FakeExecutor:
+    """Pretends to be Modal: throughput depends on the GPU each job asks for."""
+
+    idle_billing_s = 2
+
+    def __init__(self, tps, fail_kind=None, fingerprint="data-A"):
+        self.tps, self.fail_kind, self.fingerprint = tps, fail_kind, fingerprint
+        self.gpu = "L40S"
+        self.jobs = []
+
+    def run(self, job):
+        self.jobs.append(dict(job))
+        if job["kind"] == self.fail_kind:
+            raise RuntimeError("container crashed")
+        m = {"val_loss": 3.0, "retention_loss": 3.1}
+        base = {"data_fingerprint": self.fingerprint}
+        if job["kind"] == "calibrate":
+            return {**base, "tokens_per_s": self.tps[job["gpu"]], "eval_seconds": 5, "load_seconds": 5,
+                    "save_seconds": 5, "metrics": m, "peak_mem_gb": 20, "ckpt_bytes": 7e9}
+        if job["kind"] == "evaluate":
+            return {**base, "metrics": m}
+        return {**base, "evals": {str(job["tokens"]): m}, "trained_tokens": job["tokens"],
+                "train_flops": 1.0}
+
+    def delete_checkpoint(self, p):
+        pass
+
+    def drop_optimizer_state(self, p):
+        pass
+
+
+RATES = {"cpu_core_per_hour": 0.04716, "mem_gb_per_hour": 0.007992}
+
+
+def make_search(tmp_path, ex, **kw):
+    led = Ledger(tmp_path / "ledger.sqlite")
+    try:
+        led.init_pots()
+    except Exception:
+        pass
+    arch = Archive(tmp_path / "archive.jsonl")
+    cms = {g: CostModel(gpu_per_hour=r, cpu_cores=4, mem_gb=32, **RATES)
+           for g, r in {"L40S": 1.9908, "H100": 4.2912}.items()}
+    cfg = SearchConfig(t1_tokens=1000, t2_tokens=1000, t3_tokens=1000, **kw)
+    s = Search(tmp_path, led, arch, ex, None, cms, cfg, 1000.0, gpu="L40S",
+               cpu_cost_model=CostModel(gpu_per_hour=0, cpu_cores=4, mem_gb=32, **RATES))
+    if "root" not in arch:
+        spec = tiny_spec()
+        arch.put(Candidate(id="root", spec=spec.to_dict(), fingerprint=spec.fingerprint(), status="root",
+                           checkpoint="ckpt/root", params=1000, inference_flops_per_token=1.0))
+    return s
+
+
+def test_cost_model_includes_cpu_and_ram():
+    cm = CostModel(gpu_per_hour=1.9908, cpu_cores=4, mem_gb=32, **RATES)
+    assert cm.rate_per_hour == pytest.approx(1.9908 + 4 * 0.04716 + 32 * 0.007992)
+
+
+@pytest.mark.parametrize("tps,expected", [({"L40S": 20000, "H100": 36000}, "L40S"),   # H100 1.8x faster, ~1.94x full price
+                                          ({"L40S": 20000, "H100": 60000}, "H100")])  # 3x faster wins
+def test_calibration_picks_most_tokens_per_dollar(tmp_path, tps, expected):
+    ex = FakeExecutor(tps)
+    s = make_search(tmp_path, ex)
+    cal = s.calibrate(n_seeds=2)
+    assert cal["selected_gpu"] == expected and s.gpu == expected and ex.gpu == expected
+    bench = cal["benchmarks"]
+    assert set(bench) == {"L40S", "H100"}
+    assert bench[expected]["tokens_per_dollar"] == max(b["tokens_per_dollar"] for b in bench.values())
+    # every job after the benchmark ran on the chosen GPU
+    assert all(j["gpu"] == expected for j in ex.jobs if not j["job_id"].startswith("calibrate/throughput"))
+    # both benchmarks were billed at their own rate (GPU + CPU + RAM), plus idle time
+    assert s.ledger.report()["pots"]["calibration"]["spent"] > 0
+    # a later stage (new process) restores the choice and the measured throughput
+    s2 = make_search(tmp_path, FakeExecutor(tps))
+    assert s2.gpu == expected and s2.tokens_per_s == tps[expected]
+
+
+def test_failed_jobs_are_charged(tmp_path):
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}, fail_kind="evaluate"))
+    s.ledger.advance_phase("calibration")
+    with pytest.raises(RuntimeError):
+        s.run("calibration", {"job_id": "x", "kind": "evaluate"}, 0.5)
+    rep = s.ledger.report()
+    assert rep["by_category"]["failed"] > 0 and rep["pots"]["calibration"]["reserved"] == 0
+
+
+def test_data_lock(tmp_path):
+    ex = FakeExecutor({"L40S": 1, "H100": 1}, fingerprint="data-A")
+    s = make_search(tmp_path, ex)
+    s.ledger.advance_phase("calibration")
+    s.run("calibration", {"job_id": "a", "kind": "evaluate"}, 0.5)
+    assert s.state["data_fingerprint"] == "data-A"
+    ex.fingerprint = "data-B"      # e.g. code data added before exploration: allowed, calibration redone
+    s.run("calibration", {"job_id": "b", "kind": "evaluate"}, 0.5)
+    assert s.state["data_fingerprint"] == "data-B" and "calibration" not in s.state
+    s.ledger.advance_phase("exploration")
+    ex.fingerprint = "data-C"      # after exploration started: refused
+    with pytest.raises(DataMismatchError):
+        s.run("exploration", {"job_id": "c", "kind": "evaluate"}, 0.5)
+
+
+def test_cpu_jobs_billed_without_gpu(tmp_path):
+    ex = FakeExecutor({"L40S": 1, "H100": 1})
+    s = make_search(tmp_path, ex)
+    s.run("storage", {"job_id": "prep", "kind": "evaluate"}, 0.3, gpu="cpu")
+    assert ex.jobs[-1]["gpu"] == "cpu"
+    assert s.ledger.report()["by_category"]["gpu"] == 0
+
+
+def test_storage_usage_tracked_and_charged(tmp_path):
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    s.state["storage"] = {"files": {"a": 100e9}, "last_accounted": 0.0}
+    s.account_storage()           # price unknown: usage tracked, nothing charged
+    assert s.state["storage"]["gb_hours"] > 0 and s.ledger.spent("storage") == 0
+    s.storage_per_gb_month = 0.1
+    s.account_storage()
+    assert s.ledger.spent("storage") > 0
+
+
+def test_code_source_disabled_renormalises_shares():
+    cfg = {"sources": {"general": {"share": 0.6}, "math": {"share": 0.2},
+                       "code": {"share": 0.15, "enabled": False}, "science": {"share": 0.05}}}
+    a = active_sources(cfg)
+    assert set(a) == {"general", "math", "science"}
+    assert sum(v["share"] for v in a.values()) == pytest.approx(1.0)
+    assert a["general"]["share"] == pytest.approx(0.6 / 0.85)

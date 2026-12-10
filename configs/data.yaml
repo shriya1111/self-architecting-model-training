@@ -1,8 +1,13 @@
 # Training mixture (doc section 11). Sources are streamed from the Hugging Face Hub.
 tokenizer: Qwen/Qwen3-0.6B-Base
 seed: 0
-train_tokens: 700000000        # covers exploration + confirmation + consolidation + the matched baseline
+# One fixed mixture for the whole project: every candidate, control and the matched
+# baseline read the same token stream (by offset), so comparisons are fair.
+# Sized to cover exploration + confirmation + consolidation (the baseline re-reads
+# the same tokens as the winning lineage).
+train_tokens: 1200000000
 heldout_tokens: {select: 8000000, test: 8000000, domain: 1000000, retention: 2000000}
+# Shares are renormalised over the enabled sources (60/20/5 -> 70.6/23.5/5.9% without code).
 sources:
   general:
     repo: HuggingFaceFW/fineweb-edu
@@ -16,8 +21,13 @@ sources:
     field: text
     share: 0.20
   code:
-    # TO DECIDE: the-stack-smol is gated (needs a Hugging Face token with its terms
-    # accepted). Keep only permissively licensed files.
+    # Off for now; calibration does not wait for it. To add it later:
+    #   1. accept the dataset's terms on Hugging Face with your account
+    #   2. Modal secret "huggingface-secret" containing HF_TOKEN (already created by you)
+    #   3. set enabled: true and re-run `--stage data`, then `--stage calibrate`
+    # This must happen BEFORE exploration starts: the data is locked from then on.
+    enabled: false
+    gated: true            # attaches the huggingface-secret Modal secret to the data job
     repo: bigcode/the-stack-smol
     field: content
     share: 0.15

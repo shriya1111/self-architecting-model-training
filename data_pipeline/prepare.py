@@ -15,6 +15,7 @@ so no document appears in more than one split.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import random
@@ -57,11 +58,24 @@ def chunk_shuffle(arrays: list[np.ndarray], chunk: int, seed: int) -> np.ndarray
     return np.concatenate(chunks) if chunks else np.zeros(0, np.uint32)
 
 
-def prepare_benchmarks(cfg: dict, out: Path, seed: int):
-    from datasets import load_dataset
+def prepare_benchmarks(cfg: dict, out: Path, seed: int) -> dict:
+    """Fixed benchmark subsets. A benchmark that fails to download is reported, not fatal."""
     out.mkdir(parents=True, exist_ok=True)
+    status = {}
+    for name in cfg.get("benchmarks", {}):
+        try:
+            _prepare_benchmark(name, cfg, out, seed)
+            status[name] = "ok"
+        except Exception as e:  # noqa: BLE001
+            status[name] = f"failed: {type(e).__name__}: {str(e)[:200]}"
+            print(f"  bench {name}: {status[name]}", flush=True)
+    return status
+
+
+def _prepare_benchmark(only: str, cfg: dict, out: Path, seed: int):
+    from datasets import load_dataset
     rng = random.Random(seed)
-    b = cfg.get("benchmarks", {})
+    b = {k: v for k, v in cfg.get("benchmarks", {}).items() if k == only}
 
     def dump(name, rows):
         rng.shuffle(rows)
@@ -92,29 +106,53 @@ def prepare_benchmarks(cfg: dict, out: Path, seed: int):
         dump("gsm8k", [{"question": r["question"], "answer": r["answer"]} for r in ds])
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--scale", type=float, default=1.0, help="multiply every token count (e.g. 0.001 for a dry run)")
-    args = ap.parse_args(argv)
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    out = Path(args.out)
+def active_sources(cfg: dict) -> dict:
+    """Enabled sources with shares renormalised to sum to 1.
+
+    A disabled source (e.g. gated code data that isn't available yet) is left out
+    and the others keep their relative proportions: 60/20/5 -> 70.6/23.5/5.9.
+    """
+    srcs = {k: dict(v) for k, v in cfg["sources"].items() if v.get("enabled", True)}
+    total = sum(v["share"] for v in srcs.values())
+    for v in srcs.values():
+        v["share"] = v["share"] / total
+    return srcs
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def prepare(cfg: dict, out: str | Path, scale: float = 1.0) -> dict:
+    """Build every split. Returns the manifest; also writes data_fingerprint.txt.
+
+    The fingerprint hashes the exact token files, so every job can prove it trained
+    on the same data (candidates, controls and the matched baseline alike).
+    """
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    for old in list(out.glob("*.bin")) + list(out.glob("*.json")) + list(out.glob("data_fingerprint.txt")):
+        old.unlink()  # never mix files from an earlier mixture
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(cfg["tokenizer"])
     eos = tok.eos_token_id
     seed = cfg.get("seed", 0)
-    S = lambda n: int(n * args.scale)  # noqa: E731
+    S = lambda n: int(n * scale)  # noqa: E731
     total_train = S(cfg["train_tokens"])
     held = {k: S(v) for k, v in cfg["heldout_tokens"].items()}  # select / test per category share
-    train_parts, select_parts, test_parts, manifest = [], [], [], {}
-    for name, src in cfg["sources"].items():
+    srcs = active_sources(cfg)
+    excluded = sorted(set(cfg["sources"]) - set(srcs))
+    train_parts, select_parts, test_parts, mixture = [], [], [], {}
+    for name, src in srcs.items():
         share = src["share"]
         docs = stream_docs(src)
         sel, n1 = tokenize_until(docs, tok, int(held["select"] * share), eos)
         tst, n2 = tokenize_until(docs, tok, int(held["test"] * share), eos)
         dom, n3 = tokenize_until(docs, tok, held["domain"], eos)
-        ret = None
         if src.get("retention"):
             ret, _ = tokenize_until(docs, tok, held["retention"], eos)
             write_tokens(out / "retention.bin", ret, {"source": name})
@@ -123,15 +161,33 @@ def main(argv=None):
         select_parts.append(sel)
         test_parts.append(tst)
         train_parts.append(tr)
-        manifest[name] = {"repo": src["repo"], "config": src.get("config"), "share": share,
-                          "train_tokens": int(len(tr)), "docs": {"select": n1, "test": n2, "domain": n3, "train": n4}}
-        print(f"{name}: train {len(tr):,} tokens, select {len(sel):,}, test {len(tst):,}")
-    write_tokens(out / "train.bin", chunk_shuffle(train_parts, 8192, seed), {"mixture": manifest})
+        mixture[name] = {"repo": src["repo"], "config": src.get("config"), "share": round(share, 4),
+                         "train_tokens": int(len(tr)), "docs": {"select": n1, "test": n2, "domain": n3, "train": n4}}
+        print(f"{name}: train {len(tr):,} tokens, select {len(sel):,}, test {len(tst):,}", flush=True)
+        del tr, sel, tst, dom
+    write_tokens(out / "train.bin", chunk_shuffle(train_parts, 8192, seed), {"mixture": mixture})
+    del train_parts
     write_tokens(out / "select.bin", chunk_shuffle(select_parts, 8192, seed + 1), {"split": "select"})
     write_tokens(out / "test.bin", chunk_shuffle(test_parts, 8192, seed + 2), {"split": "test"})
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    hashes = {p.name: file_sha256(p) for p in sorted(out.glob("*.bin"))}
+    fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()[:16]
+    manifest = {"mixture": mixture, "excluded_sources": excluded, "scale": scale, "seed": seed,
+                "tokenizer": cfg["tokenizer"], "file_sha256": hashes, "fingerprint": fingerprint}
     if cfg.get("benchmarks"):
-        prepare_benchmarks(cfg, out / "bench", seed)
+        manifest["benchmarks"] = prepare_benchmarks(cfg, out / "bench", seed)
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    (out / "data_fingerprint.txt").write_text(fingerprint + "\n")
+    print(f"data fingerprint {fingerprint}; excluded sources: {excluded or 'none'}", flush=True)
+    return manifest
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--scale", type=float, default=1.0, help="multiply every token count (e.g. 0.001 for a dry run)")
+    args = ap.parse_args(argv)
+    prepare(yaml.safe_load(Path(args.config).read_text()), args.out, args.scale)
 
 
 if __name__ == "__main__":

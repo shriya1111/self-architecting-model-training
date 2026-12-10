@@ -6,16 +6,32 @@ root: {source: qwen, repo: Qwen/Qwen3-0.6B-Base}
 total_budget: 150.0
 
 compute:
-  executor: modal            # modal | local
-  gpu: L40S                  # FIX 5: compare against H100 during calibration
-  # Hourly rates: PLACEHOLDERS - check the provider's current pricing page and
-  # update before calibration. The ledger bills wall-clock time x these rates.
-  gpu_per_hour: 1.95
-  cpu_core_per_hour: 0.047
-  mem_gb_per_hour: 0.008
-  cpu_cores: 4
+  executor: modal
+  # GPU prices confirmed by you (Modal, per hour = per-second price x 3600).
+  # Calibration benchmarks every GPU listed here and keeps the one with the
+  # most tokens trained per dollar (GPU + CPU + RAM).
+  gpus:
+    L40S: 1.9908        # $0.000553/s
+    H100: 4.2912        # $0.001192/s
+  default_gpu: L40S     # used only until calibration has chosen
+  # CPU and RAM are billed on top of the GPU. Rates below are Modal's published
+  # per-second prices as I understand them ($0.0000131/core/s, $0.00000222/GiB/s):
+  # PLEASE CONFIRM against your Modal pricing page.
+  cpu_core_per_hour: 0.04716
+  mem_gb_per_hour: 0.007992
+  cpu_cores: 4          # must match GPU_CPU_CORES / GPU_MEM_MB in modal_app.py
   mem_gb: 32
+  cpu_job_cores: 4      # CPU-only jobs (root checkpoint, data preparation)
+  cpu_job_mem_gb: 32
+  # Volume storage price per GB-month. null = usage is tracked and reported but
+  # not charged; set it from Modal's pricing to charge the storage pot.
+  storage_per_gb_month: null
   initial_tokens_per_s: 15000   # replaced by the calibration measurement
+
+data:
+  config: configs/data.yaml
+  scale: 1.0
+  max_cost: 1.5         # reservation for the CPU data-preparation job
 
 runner:
   data_dir: /vol/data
@@ -31,11 +47,13 @@ runner:
 
 architect:
   # Open-weight model served with vLLM on Modal (no third-party LLM API).
-  # Billed to the $4 architect pot: wall-clock time (incl. cold start) x gpu_per_hour.
+  # Billed to the $4 architect pot: (wall-clock time incl. cold start + 2 min warm idle)
+  # x (GPU + CPU + RAM) rate; the GPU price comes from compute.gpus.
   kind: modal
   model: Qwen/Qwen3-14B
   gpu: L40S
-  gpu_per_hour: 1.95          # PLACEHOLDER: check Modal's current pricing
+  cpu_cores: 4          # must match ARCHITECT_CPU_CORES / ARCHITECT_MEM_MB in modal_app.py
+  mem_gb: 48
   max_cost_per_call: 0.30     # reservation per call; ~9 min of L40S time
   temperature: 0.7
   max_tokens: 4096

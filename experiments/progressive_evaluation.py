@@ -48,20 +48,33 @@ class SearchConfig:
     max_consolidation_tokens: Optional[int] = None  # cap (smoke tests); None = use the whole protected pot
     flops_seq_len: int = 1024              # sequence length used for every FLOP estimate
     ckpt_root: Optional[str] = None        # e.g. /vol/checkpoints when jobs run on Modal
+    noise_offset: int = 0                  # where in the training stream the calibration noise runs read
     seed: int = 0
     mock_results: bool = False             # True for CPU smoke runs: results are not experimental
     initial_experiments: list = field(default_factory=list)  # Stage 2 proposals (dicts)
 
 
+class DataMismatchError(RuntimeError):
+    """A job trained on a different dataset than the one locked for this project."""
+
+
 class Search:
     def __init__(self, workdir: str | Path, ledger: Ledger, archive: Archive, executor, architect,
-                 cost_model: CostModel, cfg: SearchConfig, tokens_per_s: float, eval_overhead_s: float = 60.0):
+                 cost_models: dict[str, CostModel] | CostModel, cfg: SearchConfig, tokens_per_s: float,
+                 eval_overhead_s: float = 60.0, gpu: Optional[str] = None,
+                 cpu_cost_model: Optional[CostModel] = None, storage_per_gb_month: Optional[float] = None):
         self.dir = Path(workdir)
         self.ckpt_dir = Path(cfg.ckpt_root) if cfg.ckpt_root else self.dir / "checkpoints"
         if not cfg.ckpt_root:
             self.ckpt_dir.mkdir(parents=True, exist_ok=True)
         self.ledger, self.archive, self.ex, self.architect = ledger, archive, executor, architect
-        self.cm, self.cfg = cost_model, cfg
+        if isinstance(cost_models, CostModel):
+            cost_models = {gpu or "default": cost_models}
+        self.cost_models = dict(cost_models)          # one cost model (GPU + CPU + RAM) per GPU type
+        self.cpu_cm = cpu_cost_model or CostModel(gpu_per_hour=0.0)
+        self.storage_per_gb_month = storage_per_gb_month
+        self.cfg = cfg
+        self.gpu = gpu or next(iter(self.cost_models))
         self.tokens_per_s = tokens_per_s
         self.eval_overhead_s = eval_overhead_s
         self.rng = random.Random(cfg.seed)
@@ -69,6 +82,21 @@ class Search:
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
             "branches": {}, "threshold": None, "noise": None, "lessons": [], "cycle": 0,
             "root_flops_train": None, "root_flops_fwd": None, "winner": None, "log": []}
+        # later stages run as separate processes: restore what calibration measured and chose
+        cal = self.state.get("calibration") or {}
+        if cal.get("selected_gpu") in self.cost_models:
+            self.gpu = cal["selected_gpu"]
+        if cal.get("tokens_per_s"):
+            self.tokens_per_s = cal["tokens_per_s"]
+        if cal.get("eval_overhead_s") is not None:
+            self.eval_overhead_s = cal["eval_overhead_s"]
+        if hasattr(self.ex, "gpu"):
+            self.ex.gpu = self.gpu
+
+    @property
+    def cm(self) -> CostModel:
+        """Cost model of the GPU type currently used for training jobs."""
+        return self.cost_models[self.gpu]
 
     # ----------------------------------------------------------------- utils
     def _save_state(self):
@@ -92,24 +120,87 @@ class Search:
         secs = tokens * flops_ratio / self.tokens_per_s + n_evals * self.eval_overhead_s
         return 1.25 * secs / 3600 * self.cm.rate_per_hour + 0.001
 
-    def run(self, pot: str, job: dict, max_cost: float) -> dict:
-        """Reserve -> run with a runtime cap -> settle with the measured cost."""
-        res = self.ledger.reserve(pot, job["job_id"], max_cost, self.cm.rate_per_hour)
+    def run(self, pot: str, job: dict, max_cost: float, gpu: Optional[str] = None) -> dict:
+        """Reserve -> run with a runtime cap -> settle with the measured cost.
+
+        Billing is wall-clock time (container start-up included) x (GPU + CPU + RAM) rate of
+        the machine type the job ran on; failed jobs are charged too. gpu="cpu" runs on a
+        CPU-only container.
+        """
+        gpu = gpu or self.gpu
+        cm = self.cpu_cm if gpu == "cpu" else self.cost_models[gpu]
+        job["gpu"] = gpu
+        res = self.ledger.reserve(pot, job["job_id"], max_cost, cm.rate_per_hour)
         job["max_runtime_s"] = res.max_runtime_s
         t0 = time.time()
         try:
             out = self.ex.run(job)
         except Exception as e:
-            cost = self.cm.cost(time.time() - t0)
+            cost = cm.cost(time.time() - t0 + getattr(self.ex, "idle_billing_s", 0))
             self.ledger.settle(res.id, sum(cost.values()), cost, failed=True)
-            self.log(f"job {job['job_id']} failed: {e}")
+            self.log(f"job {job['job_id']} failed on {gpu}: {e}")
+            self.account_storage()
             raise
         wall = time.time() - t0
-        cost = self.cm.cost(wall)
+        cost = cm.cost(wall + getattr(self.ex, "idle_billing_s", 0))
         self.ledger.settle(res.id, sum(cost.values()), cost)
         out["cost"] = sum(cost.values())
         out["wall_s"] = wall
+        if out.get("ckpt_bytes") and job.get("out_ckpt"):
+            self.state.setdefault("storage", {}).setdefault("files", {})[job["out_ckpt"]] = out["ckpt_bytes"]
+        self.account_storage()
+        self.check_data(out, job)
         return out
+
+    # ------------------------------------------------------------- data lock
+    def check_data(self, out: dict, job: dict) -> None:
+        """Every candidate, control and baseline must train on the same locked dataset."""
+        fp = out.get("data_fingerprint")
+        if not fp:
+            return
+        locked = self.state.get("data_fingerprint")
+        if locked is None:
+            self.state["data_fingerprint"] = fp
+            self.log(f"training data locked: {fp}")
+            self._save_state()
+        elif fp != locked:
+            if self.ledger.phase() in ("setup", "calibration"):
+                # data may still change before exploration; calibration is then redone
+                self.state["data_fingerprint"] = fp
+                self.state.pop("calibration", None)
+                self.log(f"training data changed before exploration ({locked} -> {fp}): calibration must be redone")
+                self._save_state()
+            else:
+                raise DataMismatchError(
+                    f"job {job['job_id']} saw dataset {fp}, but this project is locked to {locked}. "
+                    "Changing data after exploration started would make the comparison with the baseline unfair; "
+                    "start a new workdir instead.")
+
+    # --------------------------------------------------------------- storage
+    def account_storage(self) -> None:
+        """Charge volume storage (GB-months) to the storage pot as time passes."""
+        st = self.state.setdefault("storage", {})
+        files = st.setdefault("files", {})
+        now = time.time()
+        last = st.get("last_accounted", now)
+        st["last_accounted"] = now
+        gb = sum(files.values()) / 1e9 + st.get("data_gb", 0.0)
+        st["current_gb"] = round(gb, 3)
+        st["gb_hours"] = st.get("gb_hours", 0.0) + gb * (now - last) / 3600
+        if self.storage_per_gb_month is None:
+            st["note"] = "storage price not set: usage is tracked but not charged"
+            self._save_state()
+            return
+        owed = st["gb_hours"] / 730.0 * self.storage_per_gb_month - st.get("charged", 0.0)
+        if owed >= 0.01:
+            self.ledger.record_expense("storage", "volume_storage", owed, "storage",
+                                       note=f"{gb:.1f} GB currently stored")
+            st["charged"] = st.get("charged", 0.0) + owed
+        self._save_state()
+
+    def forget_file(self, path: Optional[str]) -> None:
+        if path:
+            self.state.setdefault("storage", {}).setdefault("files", {}).pop(path, None)
 
     def pm(self, m: dict, tokens: int = 0, flops: float = 0.0, cost: float = 0.0, run_id=None) -> PointMetrics:
         return PointMetrics(val_loss=m.get("val_loss"), retention=m.get("retention_loss"), tokens=tokens,
@@ -134,40 +225,70 @@ class Search:
         self._save_state()
         return root
 
-    def calibrate(self, n_seeds: int = 3) -> dict:
-        """Stage 1: measure throughput/overheads, then T1-length control noise across seeds."""
+    def calibrate(self, n_seeds: int = 3, gpus: Optional[list[str]] = None) -> dict:
+        """Stage 1.
+
+        1. Benchmark every candidate GPU type on the same training job (same data, same
+           settings) and keep the one with the most tokens trained per dollar, counting
+           GPU + CPU + RAM.
+        2. On the chosen GPU: evaluate the root, then measure T1-length noise across seeds,
+           which sets the acceptance threshold.
+        """
         self.ledger.advance_phase("calibration")
         root = self.archive.get("root")
-        out = self.run("calibration", {"job_id": "calibrate/throughput", "kind": "calibrate",
-                                       "ckpt": root.checkpoint, "tokens": min(self.cfg.t1_tokens, 2_000_000),
-                                       "scratch_ckpt": str(self.ckpt_dir / "_calib")},
-                       self.est_cost(min(self.cfg.t1_tokens, 2_000_000), 2) * 2)
-        self.tokens_per_s = out["tokens_per_s"]
-        self.eval_overhead_s = out["eval_seconds"] + out["load_seconds"] + out["save_seconds"]
+        gpus = gpus or list(self.cost_models)
+        bench_tokens = min(self.cfg.t1_tokens, 2_000_000)
+        bench = {}
+        for g in gpus:
+            cm = self.cost_models[g]
+            out = self.run("calibration", {"job_id": f"calibrate/throughput_{g}", "kind": "calibrate",
+                                           "ckpt": root.checkpoint, "tokens": bench_tokens,
+                                           "scratch_ckpt": str(self.ckpt_dir / f"_calib_{g}")},
+                           1.5 * (bench_tokens / 5000 + 900) / 3600 * cm.rate_per_hour, gpu=g)
+            tps = out["tokens_per_s"]
+            bench[g] = {"tokens_per_s": tps, "rate_per_hour": cm.rate_per_hour,
+                        "tokens_per_dollar": tps * 3600 / cm.rate_per_hour,
+                        "eval_overhead_s": out["eval_seconds"] + out["load_seconds"] + out["save_seconds"],
+                        "peak_mem_gb": out.get("peak_mem_gb"), "ckpt_bytes": out.get("ckpt_bytes"),
+                        "job_cost": out["cost"]}
+            root.cost += out["cost"]
+            self.log(f"benchmark {g}: {tps:.0f} tok/s at ${cm.rate_per_hour:.4f}/h "
+                     f"-> {bench[g]['tokens_per_dollar'] / 1e6:.2f}M tokens per dollar")
+        best = max(bench, key=lambda g: bench[g]["tokens_per_dollar"])
+        self.gpu = best
+        if hasattr(self.ex, "gpu"):
+            self.ex.gpu = best
+        self.tokens_per_s = bench[best]["tokens_per_s"]
+        self.eval_overhead_s = bench[best]["eval_overhead_s"]
+        self.log(f"selected {best} for all training jobs")
+
         ev = self.run("calibration", {"job_id": "calibrate/root_eval", "kind": "evaluate", "ckpt": root.checkpoint,
                                       "telemetry": True}, self.est_cost(0, 1))
         root.evaluations["current"] = ev["metrics"]
         root.evaluations["telemetry"] = ev.get("telemetry", {})
-        root.cost += out["cost"] + ev["cost"]
+        root.cost += ev["cost"]
         self.archive.put(root, "root_eval")
-        # noise: the unchanged model healed with different data offsets
+        # noise: the unchanged model healed on different data windows
         losses, rets = [], []
-        for s in range(n_seeds):
-            r = self.run("calibration", {"job_id": f"calibrate/noise_{s}", "kind": "extend",
+        for k in range(n_seeds):
+            r = self.run("calibration", {"job_id": f"calibrate/noise_{k}", "kind": "extend",
                                          "parent_ckpt": root.checkpoint, "tokens": self.cfg.t1_tokens,
-                                         "offset": 3 * self.cfg.t1_tokens * (s + 1), "train": {}},
+                                         "offset": self.cfg.noise_offset + 3 * self.cfg.t1_tokens * (k + 1),
+                                         "train": {}},
                          self.est_cost(self.cfg.t1_tokens, 1))
-            e = r["evals"][str(self.cfg.t1_tokens)] if str(self.cfg.t1_tokens) in r["evals"] else list(r["evals"].values())[-1]
+            e = r["evals"].get(str(self.cfg.t1_tokens)) or list(r["evals"].values())[-1]
             losses.append(e["val_loss"])
             rets.append(e["retention_loss"])
         noise = pstdev(losses) if len(losses) > 1 else 0.0
         self.state["noise"] = {"val_loss_std": noise, "retention_std": pstdev(rets) if len(rets) > 1 else 0.0,
                                "samples": losses}
         self.state["threshold"] = max(self.cfg.noise_multiplier * noise, self.cfg.min_threshold)
-        self.state["calibration"] = {"tokens_per_s": self.tokens_per_s, "eval_overhead_s": self.eval_overhead_s,
-                                     "peak_mem_gb": out.get("peak_mem_gb"), "ckpt_bytes": out.get("ckpt_bytes"),
-                                     "cost_per_million_tokens": 1e6 / self.tokens_per_s / 3600 * self.cm.rate_per_hour}
-        self.log(f"calibrated: {self.tokens_per_s:.0f} tok/s, noise std {noise:.4f}, "
+        self.state["calibration"] = {
+            "selected_gpu": best, "benchmarks": bench,
+            "tokens_per_s": self.tokens_per_s, "eval_overhead_s": self.eval_overhead_s,
+            "peak_mem_gb": bench[best]["peak_mem_gb"], "ckpt_bytes": bench[best]["ckpt_bytes"],
+            "cost_per_million_tokens": 1e6 / self.tokens_per_s / 3600 * self.cm.rate_per_hour}
+        self.log(f"calibrated on {best}: {self.tokens_per_s:.0f} tok/s, noise std {noise:.4f}, "
                  f"acceptance threshold {self.state['threshold']:.4f}")
         self._save_state()
         return self.state["calibration"]
@@ -268,6 +389,7 @@ class Search:
             c.points["C"] = PointPair(status="not_reached", reason="diverged in T1")
             self.archive.put(c, "t1_failed")
             self.ex.delete_checkpoint(c.checkpoint)
+            self.forget_file(c.checkpoint)
             return c
         ctl_b = ctl.evaluations[f"tokens_{self.cfg.t1_tokens}"]
         c.points["B"] = PointPair(candidate=self.pm(b_eval, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
@@ -331,7 +453,8 @@ class Search:
             c.status_reason = (f"gap at B {gb:+.4f} (threshold {thr:.4f})" if self.retention_ok(c.points["B"])
                                else "knowledge retention below tolerance at B")
             c.points["C"] = PointPair(status="not_reached", reason="rejected at T1")
-            self.ex.delete_checkpoint(c.checkpoint)  # FIX 4: rejected after T1 -> delete
+            self.ex.delete_checkpoint(c.checkpoint)
+            self.forget_file(c.checkpoint)  # FIX 4: rejected after T1 -> delete
             c.checkpoint = None
         self.archive.put(c, "decision")
         return c

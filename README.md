@@ -68,32 +68,56 @@ python -m pytest -q tests/                     # 41 tests; RUN_QWEN=1 also check
 python run_search.py --config configs/smoke.yaml --stage all     # whole pipeline on CPU, mock data
 ```
 
-Real run, one stage at a time (state is kept in `runs/qwen3_150usd/`):
+Real run, one stage at a time, from a machine where Modal works (the Modal client uses gRPC, which
+the Claude cloud sandbox can't carry). State is kept in `runs/qwen3_150usd/`:
 
 ```bash
-python -m data_pipeline.prepare --config configs/data.yaml --out datasets/qwen3
+modal token new && modal volume create ena-vol
 ```
 
 ```bash
-modal token new && modal volume create ena-vol && modal volume put ena-vol datasets/qwen3 /data
+python run_search.py --config configs/qwen3_150usd.yaml --stage setup       # root checkpoint (CPU container)
 ```
 
 ```bash
-python run_search.py --config configs/qwen3_150usd.yaml --stage setup
+python run_search.py --config configs/qwen3_150usd.yaml --stage data        # tokenise the fixed mixture (CPU container)
 ```
 
 ```bash
-python run_search.py --config configs/qwen3_150usd.yaml --stage calibrate
+python run_search.py --config configs/qwen3_150usd.yaml --stage calibrate   # benchmark L40S vs H100, pick by tokens/$
 ```
 
-After setup and calibration, run the remaining stages in this order, inspecting `lineage.html` and `budget_report.json` between them: `explore`, `confirm`, `freeze`, `consolidate`, `baseline`, `final`, `report`.
+After calibration, run `explore`, `confirm`, `freeze`, `consolidate`, `baseline`, `final`, `report` in order,
+inspecting `lineage.html` and `budget_report.json` between them.
+
+### Billing
+
+- Every job reserves its maximum cost in the shared $150 ledger before it starts and is settled with its real cost.
+- Real cost is wall-clock time (container start-up and the idle shutdown window included) × (GPU + CPU + RAM) rate. GPU prices are in `compute.gpus`; CPU/RAM rates in `compute`.
+- Failed jobs are charged. Architect calls include their warm-idle time.
+- Volume storage is tracked in GB-hours and charged once `storage_per_gb_month` is set.
+
+### Data fairness
+
+- `--stage data` builds one fixed, fingerprinted token stream.
+- Every job reports the fingerprint of the data it read. The project is locked to the first one seen.
+- Children of a parent, the parent's control, and the matched baseline read the same batches by offset.
+- Data may still change before exploration (calibration is then redone). After that, a different dataset is refused.
+
+### Code data (optional, gated)
+
+Code is off in `configs/data.yaml` and calibration doesn't wait for it. Shares are renormalised over general/math/science (70.6/23.5/5.9%). To add it **before exploration**:
+
+1. accept `bigcode/the-stack-smol`'s terms on Hugging Face;
+2. keep the Modal secret `huggingface-secret` with `HF_TOKEN`;
+3. set `code.enabled: true`;
+4. re-run `--stage data` and `--stage calibrate`.
 
 ## Decisions still needed before paid runs
 
-1. **Code data.** `bigcode/the-stack-smol` is gated: it needs a Hugging Face token with its terms accepted. The alternative is to choose another permissively licensed code source in `configs/data.yaml`.
-2. **GPU and rates.** The hourly rates in `configs/qwen3_150usd.yaml` are placeholders. Set them from Modal's current pricing; calibration then measures throughput and resizes every token budget.
-3. **Modal token.** Needed for the `setup` and `calibrate` stages, and for the architect.
-4. **Architect model.** Default `Qwen/Qwen3-14B` on one L40S. Each call is billed to the $4 architect pot as wall-clock GPU time, including the cold start that loads the model, so roughly 10–25 calls fit. A larger model gives better proposals but costs more per call.
+1. **CPU/RAM and storage prices.** The GPU prices are confirmed. Confirm the CPU/RAM rates in `configs/qwen3_150usd.yaml`, and set `storage_per_gb_month`.
+2. **Code data.** Optional, see above.
+3. **Architect model.** Default `Qwen/Qwen3-14B` on one L40S. Each call is billed to the $4 architect pot as wall-clock GPU time, including the cold start that loads the model, so roughly 10–25 calls fit. A larger model gives better proposals but costs more per call.
 
 ## Deviations from the plan
 

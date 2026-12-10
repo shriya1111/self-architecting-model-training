@@ -4,7 +4,7 @@ workdir: runs/smoke
 root: {source: tiny, vocab_size: 256, hidden_dim: 64, intermediate_dim: 128, num_layers: 4,
        num_heads: 4, num_kv_heads: 2, head_dim: 16}
 total_budget: 150.0
-compute: {executor: local, gpu: cpu, gpu_per_hour: 2.0, cpu_core_per_hour: 0.0, mem_gb_per_hour: 0.0,
+compute: {executor: local, gpu: local, gpu_per_hour: 2.0, cpu_core_per_hour: 0.0, mem_gb_per_hour: 0.0,
           initial_tokens_per_s: 20000}
 runner:
   data_dir: runs/smoke/data

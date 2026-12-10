@@ -57,8 +57,30 @@ def stop():
         _ctx = None
 
 
-@app.function(gpu="L40S", volumes={"/vol": vol}, timeout=6 * 3600)
+# Container sizes are explicit so the ledger can bill them exactly (GPU + CPU + RAM).
+# Keep these in sync with `compute.cpu_cores` / `compute.mem_gb` in the project config.
+GPU_CPU_CORES, GPU_MEM_MB = 4.0, 32768
+CPU_JOB_CORES, CPU_JOB_MEM_MB = 4.0, 32768
+HF_SECRET = "huggingface-secret"   # holds HF_TOKEN; only attached when gated data is enabled
+
+
+IDLE_S = 2  # containers shut down 2 s after a job; the ledger bills this idle time too
+
+
+@app.function(gpu="L40S", cpu=GPU_CPU_CORES, memory=GPU_MEM_MB, volumes={"/vol": vol}, timeout=6 * 3600,
+              scaledown_window=IDLE_S)
 def run_job_remote(job: dict, env: dict) -> dict:
+    from experiments.candidate_runner import RunnerEnv, run_job
+    vol.reload()
+    out = run_job(job, RunnerEnv(**env))
+    vol.commit()
+    return out
+
+
+@app.function(cpu=CPU_JOB_CORES, memory=CPU_JOB_MEM_MB, volumes={"/vol": vol}, timeout=6 * 3600,
+              scaledown_window=IDLE_S)
+def run_job_cpu(job: dict, env: dict) -> dict:
+    """CPU-only jobs: building the root checkpoint, preparing data."""
     from experiments.candidate_runner import RunnerEnv, run_job
     vol.reload()
     out = run_job(job, RunnerEnv(**env))
@@ -74,8 +96,11 @@ def storage_op(op: str, path: str) -> None:
     vol.commit()
 
 
-@app.cls(image=architect_image, gpu="L40S", volumes={"/vol": vol}, timeout=1800,
-         scaledown_window=120)  # stays warm 2 min so the proposals of one cycle share a cold start
+ARCHITECT_CPU_CORES, ARCHITECT_MEM_MB = 4.0, 49152
+
+
+@app.cls(image=architect_image, gpu="L40S", cpu=ARCHITECT_CPU_CORES, memory=ARCHITECT_MEM_MB,
+         volumes={"/vol": vol}, timeout=1800, scaledown_window=120)  # stays warm 2 min so the proposals of one cycle share a cold start
 class ArchitectLLM:
     model: str = modal.parameter(default="Qwen/Qwen3-14B")
 
@@ -104,7 +129,9 @@ def architect_generate(messages: list[dict], model: str, gpu: str = "L40S", temp
 
 
 class ModalExecutor:
-    """Same interface as LocalExecutor; the GPU type is chosen per project config (FIX 5)."""
+    """Same interface as LocalExecutor; the GPU type is chosen per job (calibration picks it)."""
+
+    idle_billing_s = IDLE_S
 
     def __init__(self, env, gpu: str = "L40S"):
         self.env = asdict(env)
@@ -115,8 +142,14 @@ class ModalExecutor:
 
     def run(self, job: dict) -> dict:
         self._ensure()
-        timeout = int(min(max(job.get("max_runtime_s") or 3600, 300) + 300, 24 * 3600))
-        fn = run_job_remote.with_options(gpu=self.gpu, timeout=timeout)
+        # Modal stops the container at the job's allowance (runtime cap from the ledger reservation)
+        timeout = int(min(max(job.get("max_runtime_s") or 3600, 120), 24 * 3600))
+        gpu = job.get("gpu") or self.gpu
+        secrets = [modal.Secret.from_name(HF_SECRET)] if job.get("needs_hf_secret") else []
+        if gpu == "cpu":
+            fn = run_job_cpu.with_options(timeout=timeout, secrets=secrets)
+        else:
+            fn = run_job_remote.with_options(gpu=gpu, timeout=timeout, secrets=secrets)
         return fn.remote(job, self.env)
 
     def delete_checkpoint(self, path):

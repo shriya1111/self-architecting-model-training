@@ -2,6 +2,7 @@
 
     python run_search.py --config configs/smoke.yaml --stage all
     python run_search.py --config configs/qwen3_150usd.yaml --stage setup
+    python run_search.py --config configs/qwen3_150usd.yaml --stage data
     python run_search.py --config configs/qwen3_150usd.yaml --stage calibrate
     ... explore | confirm | freeze | consolidate | baseline | final | report
 
@@ -72,25 +73,54 @@ def build(cfg_path: str):
         pass  # already initialised
     archive = Archive(wd / "archive.jsonl")
     c = cfg["compute"]
-    cm = CostModel(gpu_per_hour=c["gpu_per_hour"], cpu_core_per_hour=c.get("cpu_core_per_hour", 0),
-                   mem_gb_per_hour=c.get("mem_gb_per_hour", 0), cpu_cores=c.get("cpu_cores", 4),
-                   mem_gb=c.get("mem_gb", 32))
+    gpus = c.get("gpus") or {c.get("gpu", "default"): c["gpu_per_hour"]}
+
+    def cost_model(gpu_rate, cores, mem):
+        return CostModel(gpu_per_hour=gpu_rate, cpu_core_per_hour=c.get("cpu_core_per_hour", 0),
+                         mem_gb_per_hour=c.get("mem_gb_per_hour", 0), cpu_cores=cores, mem_gb=mem)
+
+    # every GPU type is billed for its GPU plus the container's CPU cores and RAM
+    cost_models = {g: cost_model(r, c.get("cpu_cores", 4), c.get("mem_gb", 32)) for g, r in gpus.items()}
+    cpu_cm = cost_model(0.0, c.get("cpu_job_cores", 4), c.get("cpu_job_mem_gb", 32))
     env = RunnerEnv(**cfg["runner"])
     if c["executor"] == "local":
         ex = LocalExecutor(env)
     else:
         from modal_app import ModalExecutor
-        ex = ModalExecutor(env, gpu=c["gpu"])
+        ex = ModalExecutor(env, gpu=c.get("default_gpu") or next(iter(gpus)))
     a = cfg["architect"]
     if a["kind"] == "modal":
+        arch_cm = cost_model(gpus.get(a.get("gpu", "L40S"), a.get("gpu_per_hour", 0)),
+                             a.get("cpu_cores", 4), a.get("mem_gb", 48))
         architect = ModalArchitect(ledger, model=a["model"], gpu=a.get("gpu", "L40S"),
-                                   gpu_per_hour=a["gpu_per_hour"], max_cost_per_call=a.get("max_cost_per_call", 0.30),
+                                   gpu_per_hour=arch_cm.rate_per_hour,
+                                   max_cost_per_call=a.get("max_cost_per_call", 0.30),
                                    temperature=a.get("temperature", 0.7), max_tokens=a.get("max_tokens", 4096))
     else:
         architect = ScriptedArchitect(a.get("script") or default_script())
     scfg = SearchConfig(**{"flops_seq_len": cfg["runner"].get("train", {}).get("seq_len", 1024), **cfg["search"]})
-    search = Search(wd, ledger, archive, ex, architect, cm, scfg, c.get("initial_tokens_per_s", 10000))
+    search = Search(wd, ledger, archive, ex, architect, cost_models, scfg, c.get("initial_tokens_per_s", 10000),
+                    gpu=c.get("default_gpu"), cpu_cost_model=cpu_cm,
+                    storage_per_gb_month=c.get("storage_per_gb_month"))
     return cfg, search
+
+
+def prepare_data(cfg: dict, s: Search) -> dict:
+    """Build the fixed training mixture on a Modal CPU container (billed to the storage pot)."""
+    d = cfg["data"]
+    data_cfg = load_config(d["config"])
+    gated = any(src.get("enabled", True) and src.get("gated") for src in data_cfg["sources"].values())
+    job = {"job_id": "setup/prepare_data", "kind": "prepare_data", "data_config": data_cfg,
+           "out_dir": cfg["runner"]["data_dir"], "scale": d.get("scale", 1.0), "needs_hf_secret": gated}
+    out = s.run("storage", job, d.get("max_cost", 1.5), gpu="cpu")
+    m = out["manifest"]
+    tokens = sum(v["train_tokens"] for v in m["mixture"].values())
+    s.state.setdefault("storage", {})["data_gb"] = round(tokens * 4 * 1.05 / 1e9, 3)
+    s.state["data_manifest"] = {k: m[k] for k in ("mixture", "excluded_sources", "fingerprint", "benchmarks")
+                                if k in m}
+    s.check_data(out, job)
+    s._save_state()
+    return s.state["data_manifest"]
 
 
 def report(search: Search) -> dict:
@@ -109,11 +139,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--stage", default="all",
-                    choices=["setup", "calibrate", "explore", "confirm", "freeze", "consolidate", "baseline",
-                             "final", "report", "all"])
+                    choices=["setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate",
+                             "baseline", "final", "report", "all"])
     args = ap.parse_args(argv)
     cfg, s = build(args.config)
-    stages = ["setup", "calibrate", "explore", "confirm", "freeze", "consolidate", "baseline", "final", "report"]
+    stages = ["setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate", "baseline", "final",
+              "report"]
     todo = stages if args.stage == "all" else [args.stage]
     for st in todo:
         if st == "setup":
@@ -129,10 +160,13 @@ def main(argv=None):
                 else:  # build the root checkpoint inside the remote volume (no local GPU needed)
                     path = str(s.ckpt_dir / "root")
                     out = s.run("storage", {"job_id": "setup/make_root", "kind": "make_root",
-                                            "repo": cfg["root"]["repo"], "out_ckpt": path}, 0.5)
+                                            "repo": cfg["root"]["repo"], "out_ckpt": path}, 0.3, gpu="cpu")
                     from model.architecture_spec import ArchitectureSpec
                     spec = ArchitectureSpec.from_dict(out["spec"])
                 s.register_root(path, spec)
+        elif st == "data":
+            if cfg.get("data"):
+                print(json.dumps(prepare_data(cfg, s), indent=1))
         elif st == "calibrate":
             print(json.dumps(s.calibrate(), indent=1))
         elif st == "explore":

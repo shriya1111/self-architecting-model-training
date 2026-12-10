@@ -110,6 +110,12 @@ class RunnerEnv:
         return {n: TokenStream(d / f"domain_{n}.bin") for n in self.domains if (d / f"domain_{n}.bin").exists()}
 
 
+def data_fingerprint(data_dir: str | Path) -> Optional[str]:
+    """Identity of the prepared dataset (written by data_pipeline.prepare)."""
+    p = Path(data_dir) / "data_fingerprint.txt"
+    return p.read_text().strip() if p.exists() else None
+
+
 def _point(model, env, streams, extra: Optional[dict] = None) -> dict:
     t0 = time.time()
     m = evaluate_point(model, streams, env.eval, env.device, env.amp_dtype, env.domain_streams())
@@ -140,8 +146,14 @@ def _train_cfg(env: RunnerEnv, override: Optional[dict] = None) -> TrainConfig:
 def run_job(job: dict, env: RunnerEnv) -> dict:
     t_start = time.time()
     kind = job["kind"]
+    if kind == "prepare_data":
+        from data_pipeline.prepare import prepare
+        manifest = prepare(job["data_config"], job.get("out_dir") or env.data_dir, scale=job.get("scale", 1.0))
+        return {"kind": kind, "job_id": job.get("job_id"), "manifest": manifest,
+                "data_fingerprint": data_fingerprint(job.get("out_dir") or env.data_dir),
+                "runtime_s": time.time() - t_start}
     streams = env.streams()
-    out: dict = {"kind": kind, "job_id": job.get("job_id")}
+    out: dict = {"kind": kind, "job_id": job.get("job_id"), "data_fingerprint": data_fingerprint(env.data_dir)}
 
     if kind == "evaluate":
         spec, sd, _ = load_checkpoint(job["ckpt"], with_opt=False)
