@@ -110,6 +110,48 @@ def build(cfg_path: str):
     return cfg, search
 
 
+def reconcile(cfg: dict, s: Search, apply: bool = False) -> dict:
+    """Compare the ledger with Modal's bill; optionally correct unreconciled architect calls."""
+    from experiments.reconcile import estimate_architect_call, fetch_billing, summarize
+    from visualization.evolution_report import load_architect_log
+    first = sqlite3.connect(s.ledger.path).execute("SELECT MIN(created) FROM reservations").fetchone()[0]
+    start = time.strftime("%Y-%m-%d", time.gmtime(first or time.time()))
+    rows = fetch_billing(start)
+    bill = summarize(rows)
+    rep = s.ledger.report()
+    out = {"modal_bill": bill, "ledger_spent": rep["spent"],
+           "difference_bill_minus_ledger": round(bill["total"] - rep["spent"], 4),
+           "note": "the ledger also holds storage that Modal hasn't billed (free allowance) and its own "
+                   "start-up allowances; Modal bills network egress, which the ledger doesn't model"}
+    a = cfg["architect"]
+    gpu_rate = cfg["compute"]["gpus"][a.get("gpu", "L40S")]
+    full = s.architect.gpu_per_hour if hasattr(s.architect, "gpu_per_hour") else gpu_rate
+    calls = [{"started": e["time"] - e["seconds"], "seconds": e["seconds"] + 10}
+             for e in load_architect_log(s.dir / "architect_log.jsonl")]
+    results = []
+    for u in s.state.get("unreconciled_architect_calls", []):
+        if u.get("reconciled"):
+            results.append(u)
+            continue
+        others = [c for c in calls if c["started"] + c["seconds"] >= u["started"] - 3600]
+        est = estimate_architect_call(rows, u["started"], others, gpu_rate, full)
+        r = {**u, "estimate": est}
+        if est is None:
+            r["status"] = "waiting for Modal's final hourly bill"
+        elif apply:
+            old = s.ledger.adjust(u["reservation"], est["call_cost_full_rate"],
+                                  f"reconciled against Modal billing: {est['call_gpu_seconds']} GPU-seconds")
+            u.update(reconciled=True, old_charge=old, new_charge=est["call_cost_full_rate"])
+            r.update(u, status="adjusted")
+            s.log(f"architect call {u['reservation']} reconciled: ${old:.3f} -> ${est['call_cost_full_rate']:.3f}")
+        else:
+            r["status"] = "estimate ready (run with --apply to correct the ledger)"
+        results.append(r)
+    s._save_state()
+    out["architect_calls"] = results
+    return out
+
+
 def ledger_status(s: Search) -> dict:
     """Read-only: spend so far and any reservation still open (e.g. an interrupted job)."""
     rep = s.ledger.report()
@@ -215,7 +257,10 @@ def report(search: Search) -> dict:
             f.write(json.dumps(r, default=str) + "\n")
     html = render(search.archive, wd / "lineage.html", budget=rep, winner=search.state.get("winner"))
     write_candidate_table(search)
+    from visualization.evolution_report import render_report
+    rr = render_report(wd, search.archive, search.state, rep)
     return {"budget": str(wd / "budget_report.json"), "lineage": str(html), "candidates": str(wd / "candidates.csv"),
+            "evolution_report": rr["html"], "architect_actions": rr["markdown"],
             "dataset": str(wd / "intervention_dataset.jsonl"), "archive_intact": search.archive.verify()}
 
 
@@ -223,8 +268,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--stage", default="all",
-                    choices=["ledger", "setup", "data", "calibrate", "diagnose", "explore", "confirm", "freeze", "consolidate",
+                    choices=["ledger", "reconcile", "setup", "data", "calibrate", "diagnose", "explore", "confirm", "freeze", "consolidate",
                              "baseline", "final", "report", "all"])
+    ap.add_argument("--apply", action="store_true",
+                    help="with --stage reconcile: correct unreconciled charges from Modal's bill")
     ap.add_argument("--max-minutes", type=float, default=None,
                     help="pause (exit code 3) after this many minutes; remote jobs keep running")
     args = ap.parse_args(argv)
@@ -234,6 +281,8 @@ def main(argv=None):
     try:
         _run_stages(args, cfg, s)
     except StagePaused as e:
+        if args.stage == "explore":
+            print(json.dumps(report(s), indent=1))   # keep the report current at every pause
         print(f"PAUSED: job {e} is still running on Modal. Run the same command again to resume; "
               "finished jobs are reused and running jobs are reattached (nothing is paid twice).")
         sys.exit(3)
@@ -266,6 +315,8 @@ def _run_stages(args, cfg, s):
                 s.register_root(path, spec)
         elif st == "ledger":
             print(json.dumps(ledger_status(s), indent=1))
+        elif st == "reconcile":
+            print(json.dumps(reconcile(cfg, s, apply=args.apply), indent=1, default=str))
         elif st == "data":
             if cfg.get("data"):
                 print(json.dumps(prepare_data(cfg, s), indent=1))

@@ -250,11 +250,13 @@ def test_comparisons_and_replicates(tmp_path):
                         v["val_loss"] -= 0.05
             if job["kind"] == "heal":
                 out.update(point_A={"val_loss": 3.0, "retention_loss": 3.1}, params=1000,
-                           inference_flops_per_token=1.0, migration={"label": "exact", "notes": []},
+                           inference_flops_per_token=self.flops, migration={"label": "exact", "notes": []},
                            tokens_per_s=1234.0, train_flops_per_token=3.0)
             return out
 
-    s = make_search(tmp_path, GoodFake({"L40S": 1, "H100": 1}))
+    ex = GoodFake({"L40S": 1, "H100": 1})
+    ex.flops = estimate(tiny_spec(), 1024).flops_per_token_fwd   # same cost as the parent
+    s = make_search(tmp_path, ex)
     root = s.archive.get("root")
     root.params = 10**9
     root.inference_flops_per_token = estimate(tiny_spec(), s.cfg.flops_seq_len).flops_per_token_fwd
@@ -318,3 +320,97 @@ def test_architect_call_survives_pause_without_paying_twice(tmp_path):
     rows = list(sqlite3.connect(s.ledger.path).execute(
         "SELECT status FROM reservations WHERE pot='architect_api'"))
     assert rows == [("settled",)]   # exactly one reservation, settled once
+
+
+def test_normalize_architect_aliases():
+    from evolution.mutation import check_op, describe_op, normalize_op
+    op, notes = normalize_op({"op": "add_parallel_branch", "src": "block_0", "dst": "block_2", "id": "b",
+                              "type": "mlp-only", "intermediate_dim": 1536, "comment": "x"})
+    assert op["type"] == "mlp" and "comment" not in op and len(notes) == 2
+    check_op(op)
+    op, notes = normalize_op({"op": "set_mlp_width", "node": "block_1", "width": 4096, "method": "grow"})
+    assert op["method"] == "duplicate"
+    op, notes = normalize_op({"op": "set_hidden_dim", "nodes": ["block_1"], "dim": 1280, "keep_idx": [0, 1]})
+    assert "keep_idx" not in op
+    assert "parallel mlp branch" in describe_op({"op": "add_parallel_branch", "src": "a", "dst": "b", "id": "c",
+                                                 "type": "mlp"})
+
+
+def test_efficiency_candidate_promoted_and_validated(tmp_path):
+    """A cheaper candidate that is no worse than its control (within noise) is an efficiency win."""
+    from architect.proposal_validator import Proposal
+    from model.graph_validator import estimate
+
+    class EqualFake(FakeExecutor):
+        def run(self, job):
+            out = super().run(job)
+            if job["kind"] in ("heal", "extend"):
+                out["loss_curve"] = []
+            if job["kind"] == "heal":
+                out.update(point_A={"val_loss": 3.0, "retention_loss": 3.1}, params=900,
+                           inference_flops_per_token=self.flops * 0.9, migration={"label": "approximate", "notes": []},
+                           tokens_per_s=1500.0, train_flops_per_token=3.0)
+            return out
+
+    ex = EqualFake({"L40S": 1, "H100": 1})
+    ex.flops = estimate(tiny_spec(), 1024).flops_per_token_fwd
+    s = make_search(tmp_path, ex)
+    root = s.archive.get("root")
+    root.params = 10**9
+    root.inference_flops_per_token = ex.flops
+    root.evaluations["current"] = {"val_loss": 3.0, "retention_loss": 3.1}
+    s.archive.put(root)
+    s.state["threshold"] = 0.01
+    s.ledger.advance_phase("exploration")
+    p = Proposal(kind="modify", parent="root", ops=[{"op": "set_mlp_width", "node": "block_1", "width": 64}])
+    c = s.evaluate_candidate(s.t0(p, None, 1), promote_best=False)
+    assert c.status == "promoted" and c.evaluations["win_type"] == "efficiency"
+    assert c.evaluations["efficiency"]["flops_vs_parent"] == pytest.approx(0.9)
+    assert c.evaluations["validated"] is True
+
+
+def test_reconcile_estimate_and_ledger_adjust(tmp_path):
+    from datetime import datetime, timezone
+    from experiments.reconcile import estimate_architect_call, summarize
+    led = Ledger(tmp_path / "l.sqlite")
+    led.init_pots()
+    r = led.reserve("architect_api", "architect/x", 0.4)
+    led.settle(r.id, 0.4, {"gpu": 0.4}, failed=True)
+    # an hour bucket in the past: 600 L40S-seconds billed, of which another call used 400 s
+    t0 = datetime(2026, 1, 1, 10, tzinfo=timezone.utc).timestamp()
+    rows = [{"description": "evolving-neural-architecture", "interval_start": "2026-01-01T10:00:00+00:00",
+             "resource": "L40S", "cost": str(600 / 3600 * 2.0)},
+            {"description": "other-app", "interval_start": "2026-01-01T10:00:00+00:00", "resource": "L40S",
+             "cost": "5.0"}]
+    assert summarize(rows)["total"] == pytest.approx(600 / 3600 * 2.0, abs=1e-4)
+    est = estimate_architect_call(rows, t0 + 60, [{"started": t0 + 1200, "seconds": 400}], 2.0, 3.0)
+    assert est["call_gpu_seconds"] == pytest.approx(200, abs=0.5)
+    assert est["call_cost_full_rate"] == pytest.approx(200 / 3600 * 3.0, abs=1e-3)
+    old = led.adjust(r.id, est["call_cost_full_rate"], "reconciled")
+    assert old == pytest.approx(0.4)
+    assert led.spent("architect_api") == pytest.approx(est["call_cost_full_rate"], abs=1e-6)
+    assert led.adjustments()[0]["old_actual"] == pytest.approx(0.4)
+    with pytest.raises(Exception):
+        led.adjust(r.id, 100.0, "too much")   # would overdraw the pot
+
+
+def test_evolution_report_renders(tmp_path):
+    """The narrative report and charts are produced from the archive and architect log."""
+    import json as _json
+    from architect.proposal_validator import Proposal
+    from visualization.evolution_report import render_report
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    root = s.archive.get("root")
+    root.params = 10**9
+    s.archive.put(root)
+    p = Proposal(kind="modify", parent="root", expected_benefit="test idea", reasoning="because",
+                 ops=[{"op": "add_parallel_branch", "src": "block_0", "dst": "block_2", "id": "br", "type": "mlp-only"}])
+    s.t0(p, None, 1)
+    (tmp_path / "architect_log.jsonl").write_text(_json.dumps({
+        "time": 1e9, "parent": "root", "cost": 0.1, "seconds": 90,
+        "response": _json.dumps({"observations": "block 13 is underused",
+                                 "proposals": [p.model_dump()]})}) + "\n")
+    out = render_report(tmp_path, s.archive, {"threshold": 0.0038}, s.ledger.report())
+    md = (tmp_path / "report" / "architect_actions.md").read_text()
+    assert "block 13 is underused" in md and "add a parallel mlp branch br" in md and "because" in md
+    assert out["architect_calls"] == 1 and (tmp_path / "report" / "evolution_report.html").exists()

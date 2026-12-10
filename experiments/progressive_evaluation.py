@@ -51,6 +51,7 @@ class SearchConfig:
     ckpt_root: Optional[str] = None        # e.g. /vol/checkpoints when jobs run on Modal
     noise_offset: int = 0                  # where in the training stream the calibration noise runs read
     replicate_seeds: int = 2               # extra seeds/data windows for every promoted candidate
+    efficiency_margin: float = 0.02        # >= 2% fewer inference FLOPs than the parent = efficiency candidate
     replicate_window: int = 100_000_000    # token distance between replicate data windows
     storage_free_gib: float = 1024.0       # Modal includes 1 TiB of volume storage per month
     diagnose_lrs: list = field(default_factory=lambda: [5e-5, 2e-5, 1e-5, 3e-6])
@@ -577,13 +578,24 @@ class Search:
         if c.status == "failed":
             return c
         gb = c.points["B"].gap
+        eff = self.record_efficiency(c)
+        cheaper = eff["flops_vs_parent"] <= 1 - self.cfg.efficiency_margin
         clear_win = gb < -thr and self.retention_ok(c.points["B"])
+        efficient = cheaper and gb <= thr and self.retention_ok(c.points["B"])
         plausible = gb < thr and self.retention_ok(c.points["B"]) and promote_best
-        if clear_win or plausible:
+        if clear_win or efficient or plausible:
             c = self.t2(c)
             gc = c.points["C"].gap
-            if gc < -thr and self.retention_ok(c.points["C"]):
+            ret_ok = self.retention_ok(c.points["C"])
+            if gc < -thr and ret_ok:
+                c.evaluations["win_type"] = "loss"
                 c.status, c.status_reason = "promoted", f"beats control by {-gc:.4f} at C (threshold {thr:.4f})"
+            elif cheaper and gc <= thr and ret_ok:
+                c.evaluations["win_type"] = "efficiency"
+                c.status, c.status_reason = "promoted", (
+                    f"efficiency: {100 * (1 - eff['flops_vs_parent']):.1f}% fewer FLOPs/token than its parent "
+                    f"with loss within noise of the control (gap {gc:+.4f})")
+            if c.status == "promoted":
                 self.archive.put(c, "promoted")
                 c = self.replicate(c)
             else:
@@ -599,6 +611,19 @@ class Search:
         return c
 
     # ------------------------------------------------------- comparisons
+    def record_efficiency(self, c: Candidate) -> dict:
+        """Compute cost relative to the parent and to the original model (tracked for every candidate)."""
+        parent = self.archive.get(c.parent_ids[0])
+        root = self.archive.get("root")
+        root_tps = (self.state.get("calibration") or {}).get("tokens_per_s")
+        eff = {"flops_vs_parent": (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1),
+               "flops_vs_root": (c.inference_flops_per_token or 1) / max(root.inference_flops_per_token or 1, 1),
+               "params_vs_root": (c.params or 0) / max(root.params or 1, 1),
+               "throughput_vs_root": (c.evaluations.get("throughput_tokens_per_s") or 0) / root_tps
+               if root_tps else None}
+        c.evaluations["efficiency"] = eff
+        return eff
+
     def ctl_loss_at(self, parent_id: str, tokens: int) -> tuple[dict, bool]:
         """Control metrics at `tokens` (training more if needed). Returns (metrics, interpolated)."""
         ctl = self.archive.get(f"ctl_{parent_id}") if f"ctl_{parent_id}" in self.archive else None
@@ -671,7 +696,10 @@ class Search:
             self.log(f"{c.id} replicate seed {k}: gap C {rep['gap_C']:+.4f}")
         gaps = [c.points["C"].gap] + [r["gap_C"] for r in reps]
         c.evaluations["seed_gaps_C"] = gaps
-        c.evaluations["validated"] = len(gaps) > 1 and all(g < -thr for g in gaps)
+        if c.evaluations.get("win_type") == "efficiency":   # cheaper and never worse beyond noise
+            c.evaluations["validated"] = len(gaps) > 1 and all(g <= thr for g in gaps)
+        else:                                                # better than the control on every seed
+            c.evaluations["validated"] = len(gaps) > 1 and all(g < -thr for g in gaps)
         c.status_reason += (f"; validated across {len(gaps)} seeds" if c.evaluations["validated"]
                             else f"; NOT validated across seeds (gaps {', '.join(f'{g:+.4f}' for g in gaps)})")
         return c

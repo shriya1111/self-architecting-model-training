@@ -56,9 +56,16 @@ Rules:
 Point A = immediately after the change (before training), B = after short healing,
 C = after extended training. "gap" = candidate loss minus control loss (negative is better).
 
-Return ONLY a JSON object: {{"proposals": [ ... ]}} where each proposal is
+Exact values: block "type" is one of "transformer", "attention", "mlp" (MLP-only = "mlp").
+set_mlp_width "method" is "duplicate" or "zero" (only used when growing). Check the
+"blocks" table for current widths: setting a width to its current value is a no-op.
+
+Return ONLY a JSON object:
+{{"observations": "<what you notice in the measurements and archive, 2-4 sentences>",
+  "proposals": [ ... ]}} where each proposal is
 {{"kind": "modify"|"new_graph"|"crossover"|"no_change",
   "parent": "<candidate id>",
+  "reasoning": "<why this change, given the observations, 2-4 sentences>",
   "ops": [{{"op": "...", ...}}],            # for modify
   "new_spec": {{...}},                      # for new_graph (same schema as the parent spec)
   "crossover_with": "<id>", "take_from_b": ["node ids"],   # for crossover
@@ -75,6 +82,26 @@ def ops_reference() -> str:
         args = ", ".join(list(req) + [f"{o}?" for o in opt])
         lines.append(f"- {name}({args}): {desc}")
     return "\n".join(lines)
+
+
+def block_table(spec: ArchitectureSpec) -> list[str]:
+    """One line per block: id, type, widths, heads, inputs, loop and sharing."""
+    rows = []
+    for n in spec.nodes:
+        c = spec.inputs_of(n.id)
+        loop = spec.loop_of(n.id)
+        bits = [n.id, n.type, f"hidden={n.hidden_dim}"]
+        if n.intermediate_dim:
+            bits.append(f"mlp={n.intermediate_dim}")
+        if n.num_heads:
+            bits.append(f"heads={n.num_heads}/{n.num_kv_heads}")
+        bits.append("inputs=" + "+".join(c.from_) + (f" ({c.merge})" if len(c.from_) > 1 else ""))
+        if loop:
+            bits.append(f"loop x{loop.iterations} over {'+'.join(loop.blocks)}")
+        if n.share_with:
+            bits.append(f"shares {n.share_with}")
+        rows.append(" | ".join(bits))
+    return rows
 
 
 def compact_spec(spec: ArchitectureSpec) -> str:
@@ -134,6 +161,7 @@ class ModalArchitect:
         user = {
             "task": f"Propose {n} candidate(s) for parent {parent.id} (branch {parent.branch}).",
             "operations": ops_reference(),
+            "blocks": block_table(ArchitectureSpec.from_dict(parent.spec)),
             "parent_spec_yaml": compact_spec(ArchitectureSpec.from_dict(parent.spec)),
             "parent_measurements": {"params": parent.params,
                                     "inference_flops_per_token": parent.inference_flops_per_token,
@@ -173,7 +201,7 @@ class ModalArchitect:
                 from modal_app import architect_spawn
                 handle["call_id"] = architect_spawn(messages, model=self.model, gpu=self.gpu,
                                                     temperature=self.temperature, max_tokens=self.max_tokens,
-                                                    timeout=self.max_runtime_s)
+                                                    timeout=self.max_runtime_s, job_id=job_id)
         except Exception:
             if res is not None:
                 c = self._cost(time.time() - handle["started"])
@@ -187,7 +215,7 @@ class ModalArchitect:
         if text is None:
             from modal_app import architect_poll
             try:
-                text = architect_poll(handle["call_id"], timeout)
+                text = architect_poll(handle["call_id"], timeout, handle.get("job_id", ""))
             except Exception:
                 if handle.get("reservation") and self.ledger is not None:
                     c = self._cost(time.time() - handle["started"])

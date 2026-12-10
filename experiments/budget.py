@@ -63,6 +63,8 @@ class Ledger:
                 id TEXT PRIMARY KEY, pot TEXT, job TEXT, max_cost REAL, status TEXT,
                 actual REAL, breakdown TEXT, created REAL, settled REAL, note TEXT);
             CREATE TABLE IF NOT EXISTS transfers (ts REAL, src TEXT, dst TEXT, amount REAL, reason TEXT);
+            CREATE TABLE IF NOT EXISTS adjustments (
+                ts REAL, reservation TEXT, old_actual REAL, new_actual REAL, reason TEXT);
             """)
 
     @contextmanager
@@ -170,6 +172,32 @@ class Ledger:
             c.execute("UPDATE reservations SET status='settled', actual=?, breakdown=?, settled=?, "
                       "note=note || ? WHERE id=?",
                       (actual, json.dumps(breakdown), time.time(), note, reservation_id))
+
+    def adjust(self, reservation_id: str, new_actual: float, reason: str, breakdown: Optional[dict] = None) -> float:
+        """Correct a settled charge after reconciling with the provider's bill (audited).
+
+        Returns the previous amount. The correction can raise or lower the charge, but a
+        raise is refused if it would overdraw the pot."""
+        with self._tx() as c:
+            row = c.execute("SELECT status, actual, pot FROM reservations WHERE id=?", (reservation_id,)).fetchone()
+            if row is None or row[0] != "settled":
+                raise BudgetError(f"reservation {reservation_id} is not settled")
+            old, pot = row[1], row[2]
+            if new_actual > old:
+                amount = c.execute("SELECT amount FROM pots WHERE name=?", (pot,)).fetchone()[0]
+                if self._committed(c, pot) - old + new_actual > amount + 1e-9:
+                    raise BudgetError(f"adjustment would overdraw pot '{pot}'")
+            bd = json.dumps(breakdown or {"gpu": new_actual})
+            c.execute("UPDATE reservations SET actual=?, breakdown=?, note=note || ? WHERE id=?",
+                      (new_actual, bd, f" ADJUSTED({old:.4f}->{new_actual:.4f})", reservation_id))
+            c.execute("INSERT INTO adjustments VALUES (?,?,?,?,?)",
+                      (time.time(), reservation_id, old, new_actual, reason))
+        return old
+
+    def adjustments(self) -> list[dict]:
+        with self._conn() as c:
+            return [dict(zip(("ts", "reservation", "old_actual", "new_actual", "reason"), r))
+                    for r in c.execute("SELECT * FROM adjustments")]
 
     def release(self, reservation_id: str) -> None:
         with self._tx() as c:

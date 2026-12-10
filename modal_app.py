@@ -88,6 +88,19 @@ def run_job_cpu(job: dict, env: dict) -> dict:
     return out
 
 
+@app.function(volumes={"/vol": vol}, timeout=120)
+def read_architect_response(job_id: str):
+    """Fallback when a call's result has expired: the copy the architect saved on the volume."""
+    import json
+    import os
+    vol.reload()
+    p = architect_response_path(job_id)
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return json.load(f)
+
+
 @app.function(volumes={"/vol": vol}, timeout=600)
 def storage_op(op: str, path: str) -> None:
     from experiments.candidate_runner import delete_checkpoint, drop_optimizer_state
@@ -97,6 +110,14 @@ def storage_op(op: str, path: str) -> None:
 
 
 ARCHITECT_CPU_CORES, ARCHITECT_MEM_MB = 4.0, 49152
+
+
+ARCHITECT_DIR = "/vol/architect_responses"
+
+
+def architect_response_path(job_id: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in job_id)
+    return f"{ARCHITECT_DIR}/{safe}.json"
 
 
 ARCHITECT_IDLE_S = 10  # the architect GPU shuts down 10 s after a call (billed by the ledger)
@@ -116,33 +137,47 @@ class ArchitectLLM:
                        enforce_eager=True, download_dir="/vol/hf/hub")
 
     @modal.method()
-    def generate(self, messages: list[dict], temperature: float = 0.7, max_tokens: int = 4096) -> dict:
+    def generate(self, messages: list[dict], temperature: float = 0.7, max_tokens: int = 4096,
+                 job_id: str = "") -> dict:
+        import json
+        import os
         from vllm import SamplingParams
         t0 = time.time()
         out = self.llm.chat(messages, SamplingParams(temperature=temperature, max_tokens=max_tokens),
                             chat_template_kwargs={"enable_thinking": False}, use_tqdm=False)
         o = out[0]
-        return {"text": o.outputs[0].text, "seconds": time.time() - t0,
-                "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids)}
+        result = {"job_id": job_id, "model": self.model, "text": o.outputs[0].text,
+                  "seconds": time.time() - t0, "finished": time.time(),
+                  "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids)}
+        if job_id:
+            # persist the proposals and reasoning on the volume before the container can shut down
+            os.makedirs(ARCHITECT_DIR, exist_ok=True)
+            with open(architect_response_path(job_id), "w") as f:
+                json.dump(result, f)
+            vol.commit()
+        return result
 
 
 def architect_spawn(messages: list[dict], model: str, gpu: str = "L40S", temperature: float = 0.7,
-                    max_tokens: int = 4096, timeout: int = 450) -> str:
+                    max_tokens: int = 4096, timeout: int = 450, job_id: str = "") -> str:
     """Launch one architect call detached on the deployed app; returns its call id.
 
     The container stops at `timeout` (the call's budget cap) and 10 s after the call."""
     deploy()
     cls = modal.Cls.from_name(APP_NAME, "ArchitectLLM").with_options(gpu=gpu, timeout=max(120, timeout))
-    return cls(model=model).generate.spawn(messages, temperature, max_tokens).object_id
+    return cls(model=model).generate.spawn(messages, temperature, max_tokens, job_id).object_id
 
 
-def architect_poll(call_id: str, timeout: float = 30.0):
+def architect_poll(call_id: str, timeout: float = 30.0, job_id: str = ""):
     """The architect's text if finished, None while running; raises if the call failed."""
     fc = modal.FunctionCall.from_id(call_id)
     try:
         return fc.get(timeout=timeout)["text"]
     except modal.exception.OutputExpiredError as e:
-        raise JobFailed(f"architect result {call_id} expired: {e}") from e
+        saved = modal.Function.from_name(APP_NAME, "read_architect_response").remote(job_id) if job_id else None
+        if saved:
+            return saved["text"]
+        raise JobFailed(f"architect result {call_id} expired and no saved copy was found: {e}") from e
     except modal.exception.FunctionTimeoutError as e:
         raise JobFailed(f"architect call exceeded its runtime allowance: {e}") from e
     except (modal.exception.TimeoutError, TimeoutError):

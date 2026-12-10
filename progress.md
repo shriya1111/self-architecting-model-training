@@ -14,8 +14,9 @@ What has been done on the self-evolving architecture project, step by step, with
 | Diagnosis: learning-rate sweep and noise at the new rate | $0.6427 |
 | Architect weights download (CPU, 27.5 GiB) | $0.0300 |
 | Exploration: 4 starting experiments and their controls | $1.8290 |
-| Interrupted architect call (settled at its full $0.40 cap) | $0.4000 |
-| **Total** | **$3.572 of $150** |
+| Interrupted architect call (settled at its full $0.40 cap; reconciliation pending) | $0.4000 |
+| Architect calls 1–3 (evolution cycle 1) | $0.2980 |
+| **Total** | **$3.870 of $150** |
 
 By cost type: GPU $0.419, CPU $0.104, RAM $0.119, failed runs $0.030. Storage on the volume: 5.0 GB of data. It is tracked but not charged, because the storage price isn't set.
 
@@ -180,7 +181,84 @@ Gap = candidate loss minus its control's loss (negative is better). "vs original
 - The container stopped by itself 10 seconds after finishing. Its exact run time is unknown, so the call was settled at its full $0.40 cap, keeping the budget strict.
 - **Fix** (commit `3f5d84e`): architect calls are now launched detached and journaled like training jobs. A paused stage reattaches to the same call, with one reservation and one charge.
 
-## 14. Next
+## 14. Exact changes in cand_000 and cand_001
 
-- Apply `3f5d84e` on the MacBook, then continue exploration with architect-driven evolution cycles.
-- Remaining: $33.17 in the exploration pot and $3.57 in the architect pot.
+**cand_000: MLP capacity moved from the outer layers to the middle** (approximate migration).
+
+- **Blocks 0–3 and 24–27:** MLP narrowed 3072 → 2560 neurons each. The neurons kept are the most active ones, measured on training data.
+- **Blocks 10–17:** MLP widened 3072 → 3584 neurons each. 512 existing neurons per block were duplicated, which is exact.
+- **Totals:** parameters unchanged at 596,049,920, and FLOPs per token unchanged at 1.309 G. Depth is still 28 blocks.
+
+| | Candidate | Control (same tokens) | Gap |
+|---|---|---|---|
+| A: right after the change | 2.5370 | 2.3989 (original) | +0.138 |
+| B: after 1M tokens | 2.4795 | 2.3864 | +0.093 |
+| C | not reached (rejected at B) | | |
+
+- **Matched compute:** gap +0.093, the same as matched tokens since the FLOPs are unchanged.
+- **vs the original model at B:** +0.081.
+- **Other measures:** retention loss 2.815 at B (original 2.722). Throughput 27,963 tokens/s, against 27,823 for the original. Cost $0.129.
+
+**cand_001: one extra transformer block** (exact migration).
+
+- **Added block `block_13b`:** a transformer block with hidden width 1024, MLP 3072 and 16/8 heads. It's inserted between block_13 and block_14 and starts as an identity, because its output projections are zero.
+- **Rewiring:** block_14 now takes its input from block_13b instead of block_13.
+- **Totals:** parameters 611,780,864 (+2.64%), FLOPs per token 1.345 G (+2.72%), depth 29.
+
+| | Candidate | Control (same tokens) | Gap |
+|---|---|---|---|
+| A: right after the change | 2.3989 | 2.3989 (original) | 0.000 |
+| B: after 1M tokens | 2.3865 | 2.3863 | +0.0002 |
+| C: after 6M tokens | 2.3752 | 2.3751 | +0.0001 |
+
+- **Matched compute:** gaps +0.0002 at B and +0.0002 at C.
+- **vs the original model:** −0.012 at B and −0.024 at C. The control improves by the same amount, so the gain comes from training, not the new block.
+- **Other measures:** retention loss 2.716 at B. Throughput 27,325 tokens/s (−1.8% vs the original). Cost $0.457.
+
+## 15. What the architect did in evolution cycle 1 — $0.298
+
+There were three calls on Qwen3-14B (190 s, 100 s and 100 s of wall time), each building on a different branch parent.
+
+| Call | Parent | Proposal | Outcome |
+|---|---|---|---|
+| 1 | cand_001 | remove block_13b and add a parallel MLP-only branch from block_13 into block_14 | cand_004: rejected by the pre-check (`type "mlp-only"` not recognised) |
+| 1 | cand_001 | "grow" the MLPs of blocks 13 and 14 to 3072 | cand_005: rejected, since 3072 is already their width (identical to cand_001) |
+| 2 | cand_003 | parallel MLP-only branches at blocks 17 and 18 | cand_006: rejected by the pre-check (`"mlp-only"`) |
+| 2 | cand_003 | hidden width 1280 for blocks 17–19 | cand_007: rejected by the pre-check (block 17 is 1280 wide but 18–19 are 1024, so the region isn't uniform) |
+| 3 | cand_002 | remove block_15 from the loop and add a parallel MLP-only branch | cand_008: rejected by the pre-check (`"mlp-only"`) |
+| 3 | cand_002 | MLPs of looped blocks 12 and 13 → 2560 neurons | cand_009: passed, and its T1 training is running on Modal |
+
+**Fixes made in response** (in the code, not yet applied on the MacBook):
+- **Tolerant inputs:** harmless spellings are now normalized and recorded, for example `mlp-only` → `mlp` and `grow` → `duplicate`. A `keep_idx` list that doesn't fit is dropped, and unknown fields are ignored.
+- **Clearer instructions:** the architect now receives a one-line-per-block table of current widths, plus the exact allowed values.
+- **Explanations:** it's now asked for top-level `observations` and a `reasoning` field on each proposal. Both are recorded.
+
+## 16. Reconciling the $0.40 architect charge with Modal's bill
+
+- **What the bill shows:** Modal's billing report gives cost per hour and per resource. Only the architect has used L40S time since calibration ended at 13:17. In the 14:00 hour Modal billed $0.1264 of L40S time, which is 229 GPU-seconds.
+- **The other call in that hour:** architect call 1 started at about 14:57:33 and ran 190 s, of which about 147 s fell before 15:00.
+- **Provisional estimate:** that leaves about 80 s for the interrupted call, roughly **$0.06** at the architect's full rate instead of the $0.40 charged.
+- **Final step:** the new `--stage reconcile --apply` command applies the correction once Modal's 15:00-hour bill is final. The change is recorded in an audit table.
+
+## 17. Changes for this round (code ready, 60 tests pass)
+
+- **Architect proposals saved remotely:** the architect writes its full response to the Modal volume (`/vol/architect_responses/`) before its container can shut down. If a result has expired, it's read back from there.
+- **Interrupted architect calls:** a resumed run reattaches to the same call, with one reservation, one charge and no duplicate candidates. Tested, and seen live: the call started just before the interruption was reattached and charged once.
+- **Long-running work runs on Modal:** training jobs and architect calls are launched detached. The MacBook only coordinates, and the 10-minute command limit can only pause it.
+- **Efficiency tracking:**
+  - Every candidate records its FLOPs, parameters and throughput relative to its parent and to the original model.
+  - A candidate with at least 2% fewer FLOPs per token than its parent, and no worse than its control beyond noise, is promoted as an *efficiency win*. It's then validated across seeds, where every seed must stay within noise.
+- **Visual record of the architect's actions:** `report/evolution_report.html` (interactive, light and dark) and `report/architect_actions.md` (renders on GitHub) are regenerated at every pause. They contain:
+  - a chart of quality against compute, and a chart of each candidate's gap to its control
+  - the budget by pot
+  - every architect call, with its observations, reasoning, exact changes, the pre-check verdict and the training outcome
+  - a detail card per candidate, with its exact structural difference from its parent
+
+## 18. Next
+
+- The MacBook disconnected from this session at 23:09 UTC. cand_009's training keeps running on Modal and will be picked up on resume.
+- Once it's back:
+  1. apply this round's code
+  2. reconcile the $0.40 charge
+  3. continue exploration
+- Remaining: about $33.17 in the exploration pot and $3.27 in the architect pot.

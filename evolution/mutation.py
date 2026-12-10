@@ -37,6 +37,94 @@ class OpError(ValueError):
     pass
 
 
+TYPE_ALIASES = {"mlp-only": "mlp", "mlp_only": "mlp", "mlponly": "mlp", "ffn": "mlp", "feedforward": "mlp",
+                "attention-only": "attention", "attention_only": "attention", "attn": "attention",
+                "attn-only": "attention", "block": "transformer", "full": "transformer"}
+METHOD_ALIASES = {"grow": "duplicate", "widen": "duplicate", "expand": "duplicate", "copy": "duplicate",
+                  "split": "duplicate", "zeros": "zero", "zero_init": "zero", "zero-init": "zero"}
+
+
+def normalize_op(op: dict) -> tuple[dict, list[str]]:
+    """Map harmless spelling variants onto the canonical operation language.
+
+    Returns (normalized op, notes). Only aliases with one obvious meaning are mapped;
+    anything else is left for check_op to reject with a clear message.
+    """
+    op = dict(op)
+    notes = []
+    name = op.get("op")
+    if isinstance(name, str) and name.lower().replace("-", "_") in OPS and name not in OPS:
+        notes.append(f"op {name!r} -> {name.lower().replace('-', '_')!r}")
+        op["op"] = name = name.lower().replace("-", "_")
+    t = op.get("type")
+    if isinstance(t, str) and t.lower() in TYPE_ALIASES:
+        notes.append(f"type {t!r} -> {TYPE_ALIASES[t.lower()]!r}")
+        op["type"] = TYPE_ALIASES[t.lower()]
+    m = op.get("method")
+    if isinstance(m, str) and m.lower() in METHOD_ALIASES:
+        notes.append(f"method {m!r} -> {METHOD_ALIASES[m.lower()]!r}")
+        op["method"] = METHOD_ALIASES[m.lower()]
+    if name == "set_hidden_dim" and "keep_idx" in op:
+        k = op["keep_idx"]
+        if not isinstance(k, list) or len(k) != int(op.get("dim", -1)):
+            notes.append("dropped keep_idx (its length did not match dim; dimensions are chosen by importance)")
+            op.pop("keep_idx")
+    if name in OPS:
+        req, opt, _ = OPS[name]
+        for extra in [f for f in op if f not in req + opt + ("op",)]:
+            notes.append(f"ignored unknown field {extra!r}")
+            op.pop(extra)
+    return op, notes
+
+
+def describe_op(op: dict) -> str:
+    """Plain-English description of one operation (for reports)."""
+    n = op.get("op")
+    g = op.get
+    if n == "set_mlp_width":
+        return f"set the MLP of {g('node')} to {g('width')} neurons"
+    if n == "redistribute_mlp":
+        return "set MLP widths: " + ", ".join(f"{k} -> {v}" for k, v in (g("widths") or {}).items())
+    if n == "insert_block":
+        return f"insert a new {g('type', 'transformer')} block {g('id')} after {g('after')} (starts as identity)"
+    if n == "remove_block":
+        return f"remove block {g('node')}"
+    if n == "duplicate_block":
+        return f"insert {g('id')}, a copy of {g('node')}, right after it"
+    if n == "swap_blocks":
+        return f"swap the order of {g('a')} and {g('b')}"
+    if n == "set_hidden_dim":
+        return f"change the residual width of {', '.join(g('nodes') or [])} to {g('dim')}"
+    if n == "add_loop":
+        sh = "shared weights" if g("share_weights", True) else "separate weights per pass"
+        ri = ", re-injecting the loop input" if g("reinject_input") else ""
+        return f"run {' -> '.join(g('blocks') or [])} {g('iterations')} times ({sh}{ri})"
+    if n == "set_loop_iterations":
+        return f"change the loop starting at {g('first_block')} to {g('iterations')} iterations"
+    if n == "remove_loop":
+        return f"remove the loop starting at {g('first_block')}"
+    if n == "share_weights":
+        return f"make {g('node')} reuse the weights of {g('target')}"
+    if n == "unshare_weights":
+        return f"give {g('node')} its own copy of the shared weights"
+    if n == "add_skip":
+        return f"add a skip connection {g('src')} -> {g('dst')} (starts with zero weight)"
+    if n == "remove_input":
+        return f"remove the input {g('src')} from {g('dst')}"
+    if n == "add_parallel_branch":
+        w = f", width {g('hidden_dim')}" if g("hidden_dim") else ""
+        mw = f", MLP {g('intermediate_dim')}" if g("intermediate_dim") else ""
+        return (f"add a parallel {g('type', 'mlp')} branch {g('id')} from {g('src')} into {g('dst')}"
+                f"{w}{mw} (starts with zero weight)")
+    if n == "untie_embeddings":
+        return "give the output layer its own copy of the embedding matrix"
+    if n == "new_graph":
+        return "replace the whole graph with a new architecture"
+    if n == "crossover":
+        return f"graft {', '.join(g('take') or [])} from {g('with')}"
+    return str(op)
+
+
 def check_op(op: dict) -> None:
     name = op.get("op")
     if name not in OPS:

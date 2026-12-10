@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from evolution.archive import Archive
 from evolution.crossover import CrossoverError, crossover
 from evolution.lineage import novelty
-from evolution.mutation import OpError, apply_new_graph, apply_ops, check_op
+from evolution.mutation import OpError, apply_new_graph, apply_ops, check_op, normalize_op
 from migration.weight_transfer import MigrationResult, fresh_state
 from model.architecture_spec import ArchitectureSpec
 from model.graph_model import GraphModel
@@ -34,6 +34,8 @@ class Proposal(BaseModel):
     estimated_compute: str = ""
     migration_strategy: str = ""
     predicted_val_loss_delta: Optional[float] = None  # vs control at point B (negative = better)
+    reasoning: str = ""                                # the architect's own explanation
+    normalization_notes: list[str] = Field(default_factory=list)  # aliases mapped before validation
 
 
 class T0Result(BaseModel):
@@ -84,6 +86,15 @@ def validate_proposal(proposal: Proposal, archive: Archive, limits: ResourceLimi
                       min_novelty: float = 0.01, check_dynamic: bool = True) -> T0Result:
     if proposal.kind == "no_change":
         return T0Result(ok=True, reason="no_change")
+    if proposal.kind == "modify" and proposal.ops:
+        normalized, notes = [], []
+        for op in proposal.ops:
+            o, n = normalize_op(op)
+            normalized.append(o)
+            notes += n
+        if notes:
+            proposal.ops = normalized
+            proposal.normalization_notes = notes
     if proposal.parent not in archive:
         return T0Result(ok=False, reason=f"unknown parent {proposal.parent}")
     parent_spec = ArchitectureSpec.from_dict(archive.get(proposal.parent).spec)
