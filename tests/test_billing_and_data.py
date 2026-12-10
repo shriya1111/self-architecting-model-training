@@ -29,7 +29,8 @@ class FakeExecutor:
                     "save_seconds": 5, "metrics": m, "peak_mem_gb": 20, "ckpt_bytes": 7e9}
         if job["kind"] == "evaluate":
             return {**base, "metrics": m}
-        return {**base, "evals": {str(job["tokens"]): m}, "trained_tokens": job["tokens"],
+        hs = job.get("eval_at") or [job["tokens"]]
+        return {**base, "evals": {str(h): dict(m) for h in hs}, "trained_tokens": job["tokens"],
                 "train_flops": 1.0}
 
     # detached interface: submit returns a call id, poll returns None while "running"
@@ -132,10 +133,14 @@ def test_cpu_jobs_billed_without_gpu(tmp_path):
 
 def test_storage_usage_tracked_and_charged(tmp_path):
     s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
-    s.state["storage"] = {"files": {"a": 100e9}, "last_accounted": 0.0}
+    s.state["storage"] = {"files": {"a": 100 * 2**30}, "last_accounted": 0.0}
     s.account_storage()           # price unknown: usage tracked, nothing charged
-    assert s.state["storage"]["gb_hours"] > 0 and s.ledger.spent("storage") == 0
-    s.storage_per_gb_month = 0.1
+    assert s.state["storage"]["gib_hours"] > 0 and s.ledger.spent("storage") == 0
+    s.storage_per_gb_month = 0.09
+    s.account_storage()           # 100 GiB is inside the 1 TiB free allowance: still nothing
+    assert s.ledger.spent("storage") == 0 and s.state["storage"]["current_gib"] == pytest.approx(100)
+    s.cfg.storage_free_gib = 10   # beyond the allowance: charged for the excess only
+    s.state["storage"]["last_accounted"] = 0.0
     s.account_storage()
     assert s.ledger.spent("storage") > 0
 
@@ -194,3 +199,80 @@ def test_same_proposal_is_the_same_candidate(tmp_path):
     c2 = s.t0(Proposal.model_validate(p.model_dump()), None, 1)   # e.g. a resumed stage
     assert c1 is not None and c2.id == c1.id
     assert sum(1 for c in s.archive.all() if c.id.startswith("cand")) == 1
+
+
+def test_resumed_exploration_does_not_double_count(tmp_path):
+    """Re-running a stage after a pause must not add a finished candidate's tokens again."""
+    from architect.proposal_validator import Proposal
+
+    class TrainingFake(FakeExecutor):
+        def run(self, job):
+            out = super().run(job)
+            if job["kind"] in ("heal", "extend"):
+                out["loss_curve"] = []
+            if job["kind"] == "heal":
+                out.update(point_A={"val_loss": 3.0, "retention_loss": 3.1}, params=1000,
+                           inference_flops_per_token=1.0, migration={"label": "exact", "notes": []},
+                           loss_curve=[], spec=job.get("spec"))
+            return out
+
+    s = make_search(tmp_path, TrainingFake({"L40S": 1, "H100": 1}))
+    from model.graph_validator import estimate
+    root = s.archive.get("root")
+    root.params = 10**9
+    root.inference_flops_per_token = estimate(tiny_spec(), s.cfg.flops_seq_len).flops_per_token_fwd
+    root.evaluations["current"] = {"val_loss": 3.0, "retention_loss": 3.1}
+    s.archive.put(root)
+    s.state["threshold"] = 0.01
+    s.ledger.advance_phase("exploration")
+    p = Proposal(kind="modify", parent="root", ops=[{"op": "set_mlp_width", "node": "block_1", "width": 192}])
+    c = s.evaluate_candidate(s.t0(p, None, 1), promote_best=True)
+    tokens, cost = c.tokens_trained, c.cost
+    assert tokens > 0
+    again = s.evaluate_candidate(s.t0(Proposal.model_validate(p.model_dump()), None, 1), promote_best=True)
+    assert again.tokens_trained == tokens and again.cost == cost
+    assert s.lineage_offset(again.id) == tokens
+
+
+def test_comparisons_and_replicates(tmp_path):
+    """Promoted candidates get gaps vs the original model, compute-matched gaps and seed replicates."""
+    from architect.proposal_validator import Proposal
+    from model.graph_validator import estimate
+
+    class GoodFake(FakeExecutor):
+        """Candidates are 0.05 better than controls at every evaluation."""
+        def run(self, job):
+            out = super().run(job)
+            if job["kind"] in ("heal", "extend"):
+                out["loss_curve"] = []
+                if job["kind"] == "heal" or "cand_" in job["job_id"]:
+                    for v in out["evals"].values():
+                        v["val_loss"] -= 0.05
+            if job["kind"] == "heal":
+                out.update(point_A={"val_loss": 3.0, "retention_loss": 3.1}, params=1000,
+                           inference_flops_per_token=1.0, migration={"label": "exact", "notes": []},
+                           tokens_per_s=1234.0, train_flops_per_token=3.0)
+            return out
+
+    s = make_search(tmp_path, GoodFake({"L40S": 1, "H100": 1}))
+    root = s.archive.get("root")
+    root.params = 10**9
+    root.inference_flops_per_token = estimate(tiny_spec(), s.cfg.flops_seq_len).flops_per_token_fwd
+    root.evaluations["current"] = {"val_loss": 3.0, "retention_loss": 3.1}
+    s.archive.put(root)
+    s.state["threshold"] = 0.01
+    s.ledger.advance_phase("exploration")
+    p = Proposal(kind="modify", parent="root", ops=[{"op": "set_mlp_width", "node": "block_1", "width": 192}])
+    c = s.evaluate_candidate(s.t0(p, None, 1), promote_best=True)
+    assert c.status == "promoted"
+    ev = c.evaluations
+    assert ev["vs_root"]["B"]["val_loss"] == pytest.approx(-0.05)
+    assert set(ev["compute_matched"]) == {"B", "C"}
+    assert {"flops_ratio", "control_tokens", "gap_val_loss"} <= set(ev["compute_matched"]["C"])
+    assert len(ev["replicates"]) == 2 and ev["validated"] is True
+    assert ev["throughput_tokens_per_s"] == 1234.0
+    # rejected candidates keep their weights (only optimizer state is dropped)
+    s.state["threshold"] = 1.0
+    p2 = Proposal(kind="modify", parent="root", ops=[{"op": "add_skip", "src": "block_0", "dst": "block_3"}])
+    c2 = s.evaluate_candidate(s.t0(p2, None, 1), promote_best=False)
+    assert c2.status == "rejected" and c2.checkpoint is not None

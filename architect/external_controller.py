@@ -31,15 +31,27 @@ with short continued pretraining, and compares it against an unchanged control.
 
 Rules:
 - Activation functions never change (SwiGLU / SiLU). Tokenizer, vocabulary and objective are fixed.
-- Use only the listed operations, or a complete new graph spec built from the same primitives
-  (transformer / attention-only / mlp-only blocks, projections, add/weighted/gated/concat merges,
-  parameter sharing, bounded fixed-count loops). No new primitives.
-- Prefer changes that keep pretrained knowledge (exact or approximate migrations). Radical
-  redesigns that discard most weights are high-risk: the budget may not recover them.
-- Bigger is not automatically better: candidates are judged on validation loss, knowledge
-  retention, and inference compute together. NO_CHANGE is a valid answer.
-- Widths must be multiples of 64; loops at most {max_iter} iterations; parameter growth at most {max_growth:.0%}.
-- Learn from the archive: failed experiments are as informative as successful ones.
+- You are NOT limited to conventional transformer stacks. Within the supported primitives you may:
+  give different blocks different hidden widths and MLP widths (heterogeneous dimensions); add,
+  remove, duplicate or reorder blocks; use attention-only or MLP-only blocks; create parallel
+  branches merged by add / weighted / gated / concat; add skip connections across any distance;
+  share weights between blocks; make blocks or groups of blocks recurrent (fixed-count loops,
+  optionally re-injecting the loop input); or propose an entirely new graph (kind "new_graph")
+  that differs substantially from a transformer. Bold structural hypotheses are welcome.
+- Primitives available: transformer / attention-only / mlp-only residual blocks, learned
+  projections between widths, merges (add, weighted, gated, concat), parameter sharing,
+  bounded fixed-count recurrence. No new primitives and no activation changes.
+- Weight migration keeps pretrained knowledge where it can (exact or approximate). A redesign that
+  discards most pretrained weights is allowed, but it will start far behind and short healing
+  may not recover it: say so in "risks" and justify it.
+- Candidates are judged on held-out validation loss against an unchanged control trained on the
+  same tokens, and also against a control given the same training compute, and against the
+  original model; knowledge retention must not regress. Bigger or more compute is not
+  automatically better. NO_CHANGE is a valid answer.
+- Resource limits: widths multiples of 64; loops at most {max_iter} iterations; total parameters at
+  most {max_growth:.0%} above the original model.
+- Learn from the archive: failed experiments are as informative as successful ones. Explain your
+  reasoning in "expected_benefit" and "risks"; it is recorded for later analysis.
 
 Point A = immediately after the change (before training), B = after short healing,
 C = after extended training. "gap" = candidate loss minus control loss (negative is better).
@@ -82,6 +94,11 @@ def archive_summary(archive: Archive, limit: int = 30) -> list[dict]:
             "retention_B": c.points["B"].candidate.retention if c.points["B"].candidate else None,
             "params": c.params, "inference_flops_per_token": c.inference_flops_per_token,
             "predicted_gap_B": (c.proposal or {}).get("predicted_val_loss_delta"),
+            "vs_original_model": c.evaluations.get("vs_root"),
+            "compute_matched_gap": {p: v.get("gap_val_loss")
+                                    for p, v in (c.evaluations.get("compute_matched") or {}).items()},
+            "validated_across_seeds": c.evaluations.get("validated"),
+            "seed_gaps_C": c.evaluations.get("seed_gaps_C"),
         })
     return out
 
@@ -100,13 +117,15 @@ class ModalArchitect:
 
     def __init__(self, ledger: Optional[Ledger] = None, model: str = DEFAULT_MODEL, gpu: str = "L40S",
                  gpu_per_hour: float = 1.95, max_cost_per_call: float = 0.30, temperature: float = 0.7,
-                 max_tokens: int = 4096, backend: Optional[Callable] = None, idle_billing_s: float = 120.0):
+                 max_tokens: int = 4096, backend: Optional[Callable] = None, idle_billing_s: float = 10.0,
+                 log_path: Optional[str] = None):
         self.ledger, self.model, self.gpu = ledger, model, gpu
         self.gpu_per_hour, self.max_cost_per_call = gpu_per_hour, max_cost_per_call
         self.temperature, self.max_tokens = temperature, max_tokens
         self.backend = backend
         # the container stays warm after a call (scaledown window) and that idle time is billed
         self.idle_billing_s = idle_billing_s if backend is None else 0.0
+        self.log_path = log_path
         self.log: list[dict] = []
 
     def build_messages(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int):
@@ -154,7 +173,12 @@ class ModalArchitect:
         cost = (time.time() - t0 + self.idle_billing_s) / 3600 * self.gpu_per_hour
         if res is not None:
             self.ledger.settle(res.id, cost, {"gpu": cost})
-        self.log.append({"parent": parent.id, "cost": cost, "response": text})
+        entry = {"time": time.time(), "parent": parent.id, "model": self.model, "cost": cost,
+                 "seconds": time.time() - t0, "context": context, "response": text}
+        self.log.append(entry)
+        if self.log_path:  # the architect's full reasoning is kept for later analysis
+            with open(self.log_path, "a") as f:
+                f.write(json.dumps(entry, default=str) + "\n")
         return parse_proposals(text, parent.id)
 
 

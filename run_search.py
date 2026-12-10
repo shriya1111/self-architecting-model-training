@@ -98,14 +98,15 @@ def build(cfg_path: str):
                              a.get("cpu_cores", 4), a.get("mem_gb", 48))
         architect = ModalArchitect(ledger, model=a["model"], gpu=a.get("gpu", "L40S"),
                                    gpu_per_hour=arch_cm.rate_per_hour,
-                                   max_cost_per_call=a.get("max_cost_per_call", 0.30),
-                                   temperature=a.get("temperature", 0.7), max_tokens=a.get("max_tokens", 4096))
+                                   max_cost_per_call=a.get("max_cost_per_call", 0.40),
+                                   temperature=a.get("temperature", 0.7), max_tokens=a.get("max_tokens", 4096),
+                                   log_path=str(wd / "architect_log.jsonl"))
     else:
         architect = ScriptedArchitect(a.get("script") or default_script())
     scfg = SearchConfig(**{"flops_seq_len": cfg["runner"].get("train", {}).get("seq_len", 1024), **cfg["search"]})
     search = Search(wd, ledger, archive, ex, architect, cost_models, scfg, c.get("initial_tokens_per_s", 10000),
                     gpu=c.get("default_gpu"), cpu_cost_model=cpu_cm,
-                    storage_per_gb_month=c.get("storage_per_gb_month"))
+                    storage_per_gb_month=c.get("storage_per_gib_month", c.get("storage_per_gb_month")))
     return cfg, search
 
 
@@ -122,6 +123,19 @@ def ledger_status(s: Search) -> dict:
             "pots": {k: {"spent": v["spent"], "reserved": v["reserved"], "available": v["available"]}
                      for k, v in rep["pots"].items()},
             "open_reservations": open_res}
+
+
+def prepare_architect(cfg: dict, s: Search) -> None:
+    """Download the architect model's weights to the volume once, billed to the architect pot."""
+    a = cfg["architect"]
+    if a.get("kind") != "modal" or s.state.get("architect_weights") == a["model"]:
+        return
+    out = s.run("architect_api", {"job_id": f"architect/download/{a['model']}", "kind": "download_model",
+                                  "repo": a["model"]}, a.get("download_max_cost", 0.25), gpu="cpu")
+    s.state["architect_weights"] = a["model"]
+    s.state.setdefault("storage", {}).setdefault("files", {})["/vol/hf/hub/" + a["model"]] = out["bytes"]
+    s.account_storage()
+    s.log(f"architect weights {a['model']} on the volume ({out['bytes'] / 2**30:.1f} GiB, ${out['cost']:.3f})")
 
 
 def prepare_data(cfg: dict, s: Search) -> dict:
@@ -144,6 +158,54 @@ def prepare_data(cfg: dict, s: Search) -> dict:
     return s.state["data_manifest"]
 
 
+def candidate_table(s: Search) -> list[dict]:
+    """One row per candidate with everything needed to analyse the search (requirement 7)."""
+    rows = []
+    for c in s.archive.all():
+        if c.status == "control":
+            continue
+        ev = c.evaluations
+        def pt(p, side, attr):
+            pp = c.points[p]
+            m = getattr(pp, side)
+            return getattr(m, attr) if m is not None else None
+        cm = ev.get("compute_matched") or {}
+        rows.append({
+            "id": c.id, "parents": "+".join(c.parent_ids), "branch": c.branch, "status": c.status,
+            "changes": "; ".join(m.get("op", "?") for m in c.modifications),
+            "migration": c.migration_label, "params": c.params,
+            "inference_flops_per_token": c.inference_flops_per_token,
+            "train_flops_per_token": ev.get("train_flops_per_token"),
+            "train_tokens": c.tokens_trained, "train_flops": c.flops_trained,
+            "throughput_tokens_per_s": ev.get("throughput_tokens_per_s"),
+            "val_A": pt("A", "candidate", "val_loss"), "val_B": pt("B", "candidate", "val_loss"),
+            "val_C": pt("C", "candidate", "val_loss"),
+            "retention_B": pt("B", "candidate", "retention"), "retention_C": pt("C", "candidate", "retention"),
+            "gap_A": c.points["A"].gap, "gap_B_token_matched": c.points["B"].gap,
+            "gap_C_token_matched": c.points["C"].gap,
+            "gap_B_compute_matched": (cm.get("B") or {}).get("gap_val_loss"),
+            "gap_C_compute_matched": (cm.get("C") or {}).get("gap_val_loss"),
+            "vs_original_B": ((ev.get("vs_root") or {}).get("B") or {}).get("val_loss"),
+            "vs_original_C": ((ev.get("vs_root") or {}).get("C") or {}).get("val_loss"),
+            "seed_gaps_C": ev.get("seed_gaps_C"), "validated": ev.get("validated"),
+            "cost": round(c.cost, 4), "reason": c.status_reason,
+            "checkpoint": c.checkpoint,
+        })
+    return rows
+
+
+def write_candidate_table(s: Search) -> str:
+    import csv
+    rows = candidate_table(s)
+    path = s.dir / "candidates.csv"
+    if rows:
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    return str(path)
+
+
 def report(search: Search) -> dict:
     wd = search.dir
     rep = search.ledger.report()
@@ -152,7 +214,8 @@ def report(search: Search) -> dict:
         for r in search.archive.intervention_records():
             f.write(json.dumps(r, default=str) + "\n")
     html = render(search.archive, wd / "lineage.html", budget=rep, winner=search.state.get("winner"))
-    return {"budget": str(wd / "budget_report.json"), "lineage": str(html),
+    write_candidate_table(search)
+    return {"budget": str(wd / "budget_report.json"), "lineage": str(html), "candidates": str(wd / "candidates.csv"),
             "dataset": str(wd / "intervention_dataset.jsonl"), "archive_intact": search.archive.verify()}
 
 
@@ -160,7 +223,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--stage", default="all",
-                    choices=["ledger", "setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate",
+                    choices=["ledger", "setup", "data", "calibrate", "diagnose", "explore", "confirm", "freeze", "consolidate",
                              "baseline", "final", "report", "all"])
     ap.add_argument("--max-minutes", type=float, default=None,
                     help="pause (exit code 3) after this many minutes; remote jobs keep running")
@@ -208,9 +271,16 @@ def _run_stages(args, cfg, s):
                 print(json.dumps(prepare_data(cfg, s), indent=1))
         elif st == "calibrate":
             print(json.dumps(s.calibrate(), indent=1))
+        elif st == "diagnose":
+            res = s.diagnose_training()
+            print(json.dumps({k: v for k, v in res.items() if k not in ("0",) and not isinstance(v, dict)}
+                             | {"noise": s.state["noise"], "threshold": s.state["threshold"]}, indent=1, default=str))
         elif st == "explore":
+            prepare_architect(cfg, s)
             s.initial_experiments()
             s.evolve()
+            s.log("exploration stage finished; stopping here as approved (confirmation not started)")
+            print(json.dumps(report(s), indent=1))
         elif st == "confirm":
             s.confirm()
         elif st == "freeze":

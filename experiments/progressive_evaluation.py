@@ -50,6 +50,10 @@ class SearchConfig:
     flops_seq_len: int = 1024              # sequence length used for every FLOP estimate
     ckpt_root: Optional[str] = None        # e.g. /vol/checkpoints when jobs run on Modal
     noise_offset: int = 0                  # where in the training stream the calibration noise runs read
+    replicate_seeds: int = 2               # extra seeds/data windows for every promoted candidate
+    replicate_window: int = 100_000_000    # token distance between replicate data windows
+    storage_free_gib: float = 1024.0       # Modal includes 1 TiB of volume storage per month
+    diagnose_lrs: list = field(default_factory=lambda: [5e-5, 2e-5, 1e-5, 3e-6])
     seed: int = 0
     mock_results: bool = False             # True for CPU smoke runs: results are not experimental
     initial_experiments: list = field(default_factory=list)  # Stage 2 proposals (dicts)
@@ -143,6 +147,9 @@ class Search:
         machine type it ran on. Failed jobs are charged too. gpu="cpu" is a CPU-only container.
         """
         jid = job["job_id"]
+        if job.get("kind") in ("heal", "extend", "consolidate", "baseline", "calibrate"):
+            # one training configuration for every candidate, control and the baseline
+            job["train"] = {**self.state.get("train_override", {}), **(job.get("train") or {})}
         journal = self.state.setdefault("jobs", {})
         rec = journal.get(jid)
         if rec and rec["status"] == "done":
@@ -229,26 +236,37 @@ class Search:
 
     # --------------------------------------------------------------- storage
     def account_storage(self) -> None:
-        """Charge volume storage (GB-months) to the storage pot as time passes."""
+        """Track volume storage (GiB-hours); charge only usage above the free allowance."""
         st = self.state.setdefault("storage", {})
         files = st.setdefault("files", {})
         now = time.time()
         last = st.get("last_accounted", now)
         st["last_accounted"] = now
-        gb = sum(files.values()) / 1e9 + st.get("data_gb", 0.0)
-        st["current_gb"] = round(gb, 3)
-        st["gb_hours"] = st.get("gb_hours", 0.0) + gb * (now - last) / 3600
+        gib = sum(files.values()) / 2**30 + st.get("data_gb", 0.0) * 1e9 / 2**30
+        st["current_gib"] = round(gib, 3)
+        st["peak_gib"] = round(max(st.get("peak_gib", 0.0), gib), 3)
+        st["gib_hours"] = st.get("gib_hours", 0.0) + gib * (now - last) / 3600
+        billable = max(0.0, gib - self.cfg.storage_free_gib)
+        st["billable_gib_hours"] = st.get("billable_gib_hours", 0.0) + billable * (now - last) / 3600
         if self.storage_per_gb_month is None:
             st["note"] = "storage price not set: usage is tracked but not charged"
-            self._save_state()
-            return
-        owed = st["gb_hours"] / 730.0 * self.storage_per_gb_month - st.get("charged", 0.0)
-        if owed >= 0.01:
-            self.ledger.record_expense("storage", "volume_storage", owed, "storage",
-                                       note=f"{gb:.1f} GB currently stored")
-            st["charged"] = st.get("charged", 0.0) + owed
+        else:
+            st["note"] = (f"{gib:.1f} GiB stored; first {self.cfg.storage_free_gib:.0f} GiB/month are free, "
+                          f"then ${self.storage_per_gb_month}/GiB-month")
+            owed = st["billable_gib_hours"] / 730.0 * self.storage_per_gb_month - st.get("charged", 0.0)
+            if owed >= 0.01:
+                self.ledger.record_expense("storage", "volume_storage", owed, "storage",
+                                           note=f"{billable:.1f} GiB above the free allowance")
+                st["charged"] = st.get("charged", 0.0) + owed
         self._save_state()
 
+    def keep_weights_only(self, c: Candidate) -> None:
+        """Rejected candidates keep their weights for later analysis; only optimizer state is dropped."""
+        if c.checkpoint:
+            self.ex.drop_optimizer_state(c.checkpoint)
+            files = self.state.setdefault("storage", {}).setdefault("files", {})
+            if c.checkpoint in files and c.params:
+                files[c.checkpoint] = int(c.params * 2)  # bf16 weights
     def forget_file(self, path: Optional[str]) -> None:
         if path:
             self.state.setdefault("storage", {}).setdefault("files", {}).pop(path, None)
@@ -319,34 +337,85 @@ class Search:
         root.evaluations["telemetry"] = ev.get("telemetry", {})
         root.cost += ev["cost"]
         self.archive.put(root, "root_eval")
-        # noise: the unchanged model healed on different data windows
+        self.measure_noise(n_seeds)
+        self.state["calibration"] = {
+            "selected_gpu": best, "benchmarks": bench,
+            "tokens_per_s": self.tokens_per_s, "eval_overhead_s": self.eval_overhead_s,
+            "peak_mem_gb": bench[best]["peak_mem_gb"], "ckpt_bytes": bench[best]["ckpt_bytes"],
+            "cost_per_million_tokens": 1e6 / self.tokens_per_s / 3600 * self.cm.rate_per_hour}
+        self.log(f"calibrated on {best}: {self.tokens_per_s:.0f} tok/s, noise std "
+                 f"{self.state['noise']['val_loss_std']:.4f}, acceptance threshold {self.state['threshold']:.4f}")
+        self._save_state()
+        return self.state["calibration"]
+
+    def measure_noise(self, n_seeds: int = 3) -> dict:
+        """T1-length runs of the unchanged root on different data windows -> acceptance threshold."""
+        root = self.archive.get("root")
+        lr = self.state.get("train_override", {}).get("lr")
+        tag = "" if lr is None else f"_lr{lr:g}"
         losses, rets = [], []
         for k in range(n_seeds):
-            r = self.run("calibration", {"job_id": f"calibrate/noise_{k}", "kind": "extend",
+            r = self.run("calibration", {"job_id": f"calibrate/noise_{k}{tag}", "kind": "extend",
                                          "parent_ckpt": root.checkpoint, "tokens": self.cfg.t1_tokens,
-                                         "offset": self.cfg.noise_offset + 3 * self.cfg.t1_tokens * (k + 1),
-                                         "train": {}},
+                                         "offset": self.cfg.noise_offset + 3 * self.cfg.t1_tokens * (k + 1)},
                          self.est_cost(self.cfg.t1_tokens, 1))
             e = r["evals"].get(str(self.cfg.t1_tokens)) or list(r["evals"].values())[-1]
             losses.append(e["val_loss"])
             rets.append(e["retention_loss"])
         noise = pstdev(losses) if len(losses) > 1 else 0.0
         self.state["noise"] = {"val_loss_std": noise, "retention_std": pstdev(rets) if len(rets) > 1 else 0.0,
-                               "samples": losses}
+                               "samples": losses, "retention_samples": rets, "lr": lr}
         self.state["threshold"] = max(self.cfg.noise_multiplier * noise, self.cfg.min_threshold)
-        self.state["calibration"] = {
-            "selected_gpu": best, "benchmarks": bench,
-            "tokens_per_s": self.tokens_per_s, "eval_overhead_s": self.eval_overhead_s,
-            "peak_mem_gb": bench[best]["peak_mem_gb"], "ckpt_bytes": bench[best]["ckpt_bytes"],
-            "cost_per_million_tokens": 1e6 / self.tokens_per_s / 3600 * self.cm.rate_per_hour}
-        self.log(f"calibrated on {best}: {self.tokens_per_s:.0f} tok/s, noise std {noise:.4f}, "
-                 f"acceptance threshold {self.state['threshold']:.4f}")
         self._save_state()
-        return self.state["calibration"]
+        return self.state["noise"]
+
+    def diagnose_training(self) -> dict:
+        """Why does validation loss rise after short continued training?
+
+        1. Sanity check: learning rate 0 must reproduce the root's loss exactly (same data,
+           same code path); otherwise the training/eval pipeline itself is wrong.
+        2. Learning-rate sweep on one data window, evaluated at 1/4, 1/2 and all of a T1.
+        The learning rate with the lowest held-out loss becomes the project's training
+        setting (for candidates, controls and the baseline alike) and the noise threshold
+        is re-measured with it.
+        """
+        root = self.archive.get("root")
+        t = self.cfg.t1_tokens
+        horizons = [t // 4, t // 2, t]
+        res = {"root": {k: self.current_metrics("root").get(k) for k in ("val_loss", "retention_loss")}}
+        for lr in [0.0] + list(self.cfg.diagnose_lrs):
+            out = self.run("calibration", {"job_id": f"diagnose/lr_{lr:g}", "kind": "extend",
+                                           "parent_ckpt": root.checkpoint, "tokens": t,
+                                           "offset": self.cfg.noise_offset + 3 * t, "train": {"lr": lr},
+                                           "eval_at": horizons}, self.est_cost(t, 3))
+            res[f"{lr:g}"] = {"evals": {h: {k: out["evals"][str(h)][k] for k in ("val_loss", "retention_loss")}
+                                        for h in horizons if str(h) in out["evals"]},
+                              "train_loss_curve": out["loss_curve"], "cost": out["cost"]}
+            self.log(f"diagnose lr={lr:g}: val loss " + ", ".join(
+                f"{h // 1000}k {v['val_loss']:.4f}" for h, v in res[f'{lr:g}']['evals'].items()))
+        zero = res["0"]["evals"][t]["val_loss"]
+        res["lr0_matches_root"] = abs(zero - res["root"]["val_loss"]) < 1e-3
+        best = min(self.cfg.diagnose_lrs, key=lambda lr: res[f"{lr:g}"]["evals"][t]["val_loss"])
+        res["selected_lr"] = best
+        res["selected_beats_root"] = res[f"{best:g}"]["evals"][t]["val_loss"] < res["root"]["val_loss"]
+        self.state["diagnosis"] = res
+        if not res["lr0_matches_root"]:
+            self.log(f"PIPELINE CHECK FAILED: lr=0 gives {zero:.4f}, root is {res['root']['val_loss']:.4f}")
+            self._save_state()
+            raise RuntimeError("training/evaluation pipeline mismatch at lr=0; not changing the configuration")
+        self.state["train_override"] = {"lr": best}
+        self.log(f"selected learning rate {best:g} for all training (candidates, controls, baseline)")
+        self._save_state()
+        self.measure_noise()
+        self.log(f"noise re-measured at lr={best:g}: std {self.state['noise']['val_loss_std']:.4f}, "
+                 f"threshold {self.state['threshold']:.4f}")
+        return res
 
     # ------------------------------------------------------------- controls
-    def control(self, parent_id: str, upto: int) -> Candidate:
-        """FIX 2: one cached control per parent, extended lazily to the needed horizon."""
+    def control(self, parent_id: str, upto: int, extra: tuple = ()) -> Candidate:
+        """FIX 2: one cached control per parent, extended lazily to the needed horizon.
+
+        `extra` adds evaluation points (e.g. compute-matched token counts)."""
         cid = f"ctl_{parent_id}"
         parent = self.archive.get(parent_id)
         if cid in self.archive:
@@ -357,8 +426,9 @@ class Search:
         if ctl.tokens_trained >= upto:
             return ctl
         start = ctl.tokens_trained
-        horizons = [h for h in (self.cfg.t1_tokens, self.cfg.t1_tokens + self.cfg.t2_tokens,
-                                self.cfg.t1_tokens + self.cfg.t2_tokens + self.cfg.t3_tokens) if start < h <= upto]
+        horizons = sorted({h for h in (self.cfg.t1_tokens, self.cfg.t1_tokens + self.cfg.t2_tokens,
+                                       self.cfg.t1_tokens + self.cfg.t2_tokens + self.cfg.t3_tokens, *extra)
+                           if start < h <= upto})
         src = ctl.checkpoint if ctl.checkpoint else parent.checkpoint
         out = self.run(self.pot(), {"job_id": f"{cid}/to_{upto}", "kind": "extend", "parent_ckpt": src,
                                     "tokens": upto - start, "offset": self.lineage_offset(parent_id) + start,
@@ -448,14 +518,16 @@ class Search:
             c.points["B"] = PointPair(status="not_reached", reason="diverged in T1")
             c.points["C"] = PointPair(status="not_reached", reason="diverged in T1")
             self.archive.put(c, "t1_failed")
-            self.ex.delete_checkpoint(c.checkpoint)
-            self.forget_file(c.checkpoint)
+            self.keep_weights_only(c)
             return c
         ctl_b = ctl.evaluations[f"tokens_{self.cfg.t1_tokens}"]
         c.points["B"] = PointPair(candidate=self.pm(b_eval, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
                                   control=self.pm(ctl_b, self.cfg.t1_tokens, run_id=ctl.id), control_id=ctl.id,
                                   status="measured")
         c.evaluations["current"] = b_eval
+        c.evaluations["throughput_tokens_per_s"] = out.get("tokens_per_s")
+        c.evaluations["train_flops_per_token"] = out.get("train_flops_per_token")
+        self.record_comparisons(c, "B", b_eval, self.cfg.t1_tokens)
         c.status = "trained"
         self.archive.put(c, "t1_done")
         self.log(f"{c.id} T1: gap A {c.points['A'].gap:+.4f}, gap B {c.points['B'].gap:+.4f}")
@@ -487,12 +559,19 @@ class Search:
         c.points["C"] = PointPair(candidate=self.pm(e, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
                                   control=self.pm(ctl.evaluations[f"tokens_{upto}"], upto, run_id=ctl.id),
                                   control_id=ctl.id, status="measured")
+        self.record_comparisons(c, "C", e, upto)
         self.archive.put(c, "t2_done")
         self.log(f"{c.id} T2: gap C {c.points['C'].gap:+.4f}")
         return c
 
     def evaluate_candidate(self, c: Candidate, promote_best: bool) -> Candidate:
-        """T1 -> (T2) with promotion rules; sets status and applies storage rules (FIX 4)."""
+        """T1 -> (T2) with promotion rules; sets status and applies storage rules (FIX 4).
+
+        Idempotent on resume: a candidate that already has a decision is returned as is,
+        so its tokens and cost are never counted twice (they set every later data offset).
+        """
+        if c.status in ("promoted", "rejected", "failed", "selected"):
+            return c
         thr = self.state["threshold"]
         c = self.t1(c)
         if c.status == "failed":
@@ -505,18 +584,96 @@ class Search:
             gc = c.points["C"].gap
             if gc < -thr and self.retention_ok(c.points["C"]):
                 c.status, c.status_reason = "promoted", f"beats control by {-gc:.4f} at C (threshold {thr:.4f})"
+                self.archive.put(c, "promoted")
+                c = self.replicate(c)
             else:
                 c.status, c.status_reason = "rejected", f"gap at C {gc:+.4f} not beyond threshold {thr:.4f}"
-                self.ex.drop_optimizer_state(c.checkpoint)
+                self.keep_weights_only(c)
         else:
             c.status = "rejected"
             c.status_reason = (f"gap at B {gb:+.4f} (threshold {thr:.4f})" if self.retention_ok(c.points["B"])
                                else "knowledge retention below tolerance at B")
             c.points["C"] = PointPair(status="not_reached", reason="rejected at T1")
-            self.ex.delete_checkpoint(c.checkpoint)
-            self.forget_file(c.checkpoint)  # FIX 4: rejected after T1 -> delete
-            c.checkpoint = None
+            self.keep_weights_only(c)   # kept for analysis (weights only)
         self.archive.put(c, "decision")
+        return c
+
+    # ------------------------------------------------------- comparisons
+    def ctl_loss_at(self, parent_id: str, tokens: int) -> tuple[dict, bool]:
+        """Control metrics at `tokens` (training more if needed). Returns (metrics, interpolated)."""
+        ctl = self.archive.get(f"ctl_{parent_id}") if f"ctl_{parent_id}" in self.archive else None
+        if ctl is None or tokens > ctl.tokens_trained:
+            ctl = self.control(parent_id, tokens, extra=(tokens,))
+        if f"tokens_{tokens}" in ctl.evaluations:
+            return ctl.evaluations[f"tokens_{tokens}"], False
+        pts = {0: self.current_metrics(parent_id)}
+        for k, v in ctl.evaluations.items():
+            if k.startswith("tokens_"):
+                pts[int(k.split("_")[1])] = v
+        xs = sorted(pts)
+        lo = max(x for x in xs if x <= tokens)
+        hi = min(x for x in xs if x >= tokens)
+        w = 0.0 if hi == lo else (tokens - lo) / (hi - lo)
+        mix = {m: (1 - w) * pts[lo][m] + w * pts[hi][m] for m in ("val_loss", "retention_loss")
+               if m in pts[lo] and m in pts[hi]}
+        return mix, True
+
+    def record_comparisons(self, c: Candidate, point: str, cand_eval: dict, tokens: int) -> None:
+        """Gap vs the original Qwen3 checkpoint and vs the control at matched compute."""
+        root = self.current_metrics("root")
+        c.evaluations.setdefault("vs_root", {})[point] = {
+            "val_loss": cand_eval["val_loss"] - root["val_loss"],
+            "retention_loss": cand_eval["retention_loss"] - root["retention_loss"]}
+        parent = self.archive.get(c.parent_ids[0])
+        ratio = (c.inference_flops_per_token or 1.0) / max(parent.inference_flops_per_token or 1.0, 1.0)
+        # same compute per token -> the token-matched control point is also the compute-matched one
+        matched_tokens = tokens if abs(ratio - 1.0) < 0.005 else max(1, int(round(tokens * ratio)))
+        ctl, interp = self.ctl_loss_at(parent.id, matched_tokens)
+        c.evaluations.setdefault("compute_matched", {})[point] = {
+            "flops_ratio": ratio, "control_tokens": matched_tokens, "interpolated": interp,
+            "gap_val_loss": cand_eval["val_loss"] - ctl["val_loss"],
+            "gap_retention_loss": cand_eval["retention_loss"] - ctl.get("retention_loss", float("nan"))}
+
+    def replicate(self, c: Candidate) -> Candidate:
+        """Re-run a promoted change with other seeds on other data windows, each against its own
+        control on the same window. A change counts as validated only if every seed beats its
+        control at C by more than the threshold."""
+        thr = self.state["threshold"]
+        parent = self.archive.get(c.parent_ids[0])
+        upto = self.cfg.t1_tokens + self.cfg.t2_tokens
+        reps = c.evaluations.setdefault("replicates", [])
+        done = {r["seed"] for r in reps}
+        for k in range(1, self.cfg.replicate_seeds + 1):
+            if k in done:
+                continue
+            window = self.lineage_offset(parent.id) + k * self.cfg.replicate_window
+            ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
+            need = self.est_cost(upto, 2, ratio) + self.est_cost(upto, 2)
+            if self.ledger.available(self.pot()) < need:
+                self.log(f"{c.id}: replicate seed {k} skipped, not enough left in the {self.pot()} pot")
+                break
+            cand = self.run(self.pot(), {"job_id": f"{c.id}/rep{k}", "kind": "heal", "parent_ckpt": parent.checkpoint,
+                                         "proposal": c.proposal, "seed": self.cfg.seed + k, "tokens": upto,
+                                         "offset": window, "eval_at": [self.cfg.t1_tokens, upto]},
+                            self.est_cost(upto, 2, ratio))
+            ctl = self.run(self.pot(), {"job_id": f"ctl_{parent.id}/w{k}", "kind": "extend",
+                                        "parent_ckpt": parent.checkpoint, "tokens": upto, "offset": window,
+                                        "eval_at": [self.cfg.t1_tokens, upto]},
+                           self.est_cost(upto, 2))
+            ce, ke = cand["evals"], ctl["evals"]
+            rep = {"seed": k, "data_offset": window, "cost": cand["cost"] + ctl["cost"],
+                   "gap_B": ce[str(self.cfg.t1_tokens)]["val_loss"] - ke[str(self.cfg.t1_tokens)]["val_loss"],
+                   "gap_C": ce[str(upto)]["val_loss"] - ke[str(upto)]["val_loss"],
+                   "candidate_C": ce[str(upto)]["val_loss"], "control_C": ke[str(upto)]["val_loss"]}
+            reps.append(rep)
+            c.cost += cand["cost"]
+            self.archive.put(c, "replicate")
+            self.log(f"{c.id} replicate seed {k}: gap C {rep['gap_C']:+.4f}")
+        gaps = [c.points["C"].gap] + [r["gap_C"] for r in reps]
+        c.evaluations["seed_gaps_C"] = gaps
+        c.evaluations["validated"] = len(gaps) > 1 and all(g < -thr for g in gaps)
+        c.status_reason += (f"; validated across {len(gaps)} seeds" if c.evaluations["validated"]
+                            else f"; NOT validated across seeds (gaps {', '.join(f'{g:+.4f}' for g in gaps)})")
         return c
 
     # --------------------------------------------------------- stages 2-4

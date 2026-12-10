@@ -101,11 +101,41 @@ By cost type: GPU $0.419, CPU $0.104, RAM $0.119, failed runs $0.030. Storage on
 - A T1 step (1M tokens of healing plus evaluation) costs roughly $0.10–0.15 per candidate, so the $35 exploration pot is not the limiting factor.
 - The protected consolidation and baseline pots each buy roughly 600–700M tokens.
 
-## 10. Next: exploration — not started
+## 10. Rules for exploration (code only, no cost)
 
-Waiting for your go-ahead. Still open:
-- confirm the CPU/RAM rates
-- set a storage price, if you want storage charged
-- replace PIQA, if wanted
+Your rules for exploration, and how each one is implemented (commit after `38038fb`):
 
-The first architect call also builds the vLLM container image and downloads Qwen3-14B (about 30 GB) to the volume.
+1. **Strict budgets.**
+   - Every job, every architect call and the one-time model download reserves its maximum cost in the ledger before it starts, and is refused if its pot can't cover it.
+   - Architect calls are billed for cold start (model loading), inference and idle shutdown time, with failures charged too.
+   - Exploration draws only on the $35 exploration pot; the architect draws only on the $4 architect pot.
+2. **Architect GPU off when idle.**
+   - The architect container shuts down 10 seconds after each call, and those 10 seconds are billed.
+   - Its weights (Qwen3-14B) are downloaded once by a cheap CPU job, so GPU time is never spent downloading.
+   - vLLM runs in eager mode to shorten each cold start.
+3. **Several seeds.**
+   - The 0.0038 threshold screens candidates. Every promoted candidate is then re-run with 2 more seeds on different data windows, each against its own control on the same window.
+   - A candidate is marked *validated* only if all three seeds beat their controls.
+4. **Two baselines for comparison.** Every candidate is compared with its unchanged control and with the original Qwen3 checkpoint (`vs_root`).
+5. **The loss increase investigation.** New `diagnose` stage:
+   - A run at learning rate 0 must reproduce the original model's loss. If it doesn't, the pipeline is wrong and the configuration is not changed.
+   - A sweep over learning rates 5e-5, 2e-5, 1e-5 and 3e-6 then picks the one with the lowest held-out loss.
+   - That learning rate is used for every candidate, control and the baseline, and the noise threshold is re-measured with it.
+6. **Architect freedom.** Its instructions now explicitly invite heterogeneous widths, attention-only and MLP-only blocks, branches, skips, weight sharing, recurrence, and entirely new graphs. The only limits are resource limits.
+7. **Per-candidate records:** parameters, inference and training FLOPs, tokens, throughput, validation and retention loss at A/B/C, and cost. All written to `candidates.csv`.
+8. **Matched tokens and matched compute.**
+   - Matched tokens means the control was trained on the same number of tokens.
+   - Matched compute means the control was trained on as many tokens as the candidate's FLOPs would buy, trained further when needed and otherwise interpolated.
+9. **Everything kept.**
+   - The family tree, the architect's full responses (`architect_log.jsonl`) and rejected candidates are all kept.
+   - Rejected candidates now keep their weights; only optimizer state is dropped.
+   - Storage is tracked in GiB-hours and charged at $0.09/GiB-month only above the 1 TiB free allowance.
+10. **Stop after exploration.** The `explore` stage ends by writing the report and stops. Confirmation, consolidation and the baseline are not started.
+
+**Prices** are now all confirmed by you: CPU $0.0000131 per physical core-second, RAM $0.00000222 per GiB-second, storage $0.09 per GiB-month with 1 TiB free.
+
+## 11. Next: diagnose, then exploration
+
+To run on Modal once the update is applied on the MacBook:
+1. `--stage diagnose`, about $0.6–0.9 from the calibration pot
+2. `--stage explore`

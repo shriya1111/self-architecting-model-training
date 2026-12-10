@@ -14,18 +14,17 @@ compute:
     L40S: 1.9908        # $0.000553/s
     H100: 4.2912        # $0.001192/s
   default_gpu: L40S     # used only until calibration has chosen
-  # CPU and RAM are billed on top of the GPU. Rates below are Modal's published
-  # per-second prices as I understand them ($0.0000131/core/s, $0.00000222/GiB/s):
-  # PLEASE CONFIRM against your Modal pricing page.
+  # CPU and RAM are billed on top of the GPU (Modal official prices, confirmed by you):
+  # $0.0000131 per physical core-second, $0.00000222 per GiB-second.
   cpu_core_per_hour: 0.04716
   mem_gb_per_hour: 0.007992
   cpu_cores: 4          # must match GPU_CPU_CORES / GPU_MEM_MB in modal_app.py
   mem_gb: 32
   cpu_job_cores: 8      # CPU-only jobs (root checkpoint, data preparation); matches CPU_JOB_* in modal_app.py
   cpu_job_mem_gb: 48
-  # Volume storage price per GB-month. null = usage is tracked and reported but
-  # not charged; set it from Modal's pricing to charge the storage pot.
-  storage_per_gb_month: null
+  # Volume storage: $0.09 per GiB-month with 1 TiB free per month (confirmed by you).
+  # Usage is tracked; nothing is charged while it stays within the free allowance.
+  storage_per_gib_month: 0.09
   initial_tokens_per_s: 15000   # replaced by the calibration measurement
 
 data:
@@ -54,7 +53,8 @@ architect:
   gpu: L40S
   cpu_cores: 4          # must match ARCHITECT_CPU_CORES / ARCHITECT_MEM_MB in modal_app.py
   mem_gb: 48
-  max_cost_per_call: 0.30     # reservation per call; ~9 min of L40S time
+  max_cost_per_call: 0.40     # reservation (and so runtime cap, ~8 min) per call, incl. cold start
+  download_max_cost: 0.25     # one-time CPU job that puts the weights on the volume
   temperature: 0.7
   max_tokens: 4096
 
@@ -74,6 +74,8 @@ search:
   max_iterations: 4
   dim_multiple: 64
   confirm_top: 2
+  replicate_seeds: 2          # promoted candidates are re-run on 2 more seeds / data windows
+  storage_free_gib: 1024
   distill: false
   initial_experiments:
     - kind: modify            # non-uniform MLP widths at ~fixed parameter count

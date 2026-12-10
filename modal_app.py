@@ -99,16 +99,21 @@ def storage_op(op: str, path: str) -> None:
 ARCHITECT_CPU_CORES, ARCHITECT_MEM_MB = 4.0, 49152
 
 
+ARCHITECT_IDLE_S = 10  # the architect GPU shuts down 10 s after a call (billed by the ledger)
+
+
 @app.cls(image=architect_image, gpu="L40S", cpu=ARCHITECT_CPU_CORES, memory=ARCHITECT_MEM_MB,
-         volumes={"/vol": vol}, timeout=1800, scaledown_window=120)  # stays warm 2 min so the proposals of one cycle share a cold start
+         volumes={"/vol": vol}, timeout=1800, scaledown_window=ARCHITECT_IDLE_S)
 class ArchitectLLM:
     model: str = modal.parameter(default="Qwen/Qwen3-14B")
 
     @modal.enter()
     def load(self):
         from vllm import LLM
-        self.llm = LLM(model=self.model, max_model_len=16384, gpu_memory_utilization=0.90)
-        vol.commit()  # keep downloaded weights for the next cold start
+        # weights come from the volume (pre-downloaded by a CPU job); eager mode skips CUDA-graph
+        # capture, which shortens every cold start since the GPU is shut down between calls
+        self.llm = LLM(model=self.model, max_model_len=16384, gpu_memory_utilization=0.90,
+                       enforce_eager=True, download_dir="/vol/hf/hub")
 
     @modal.method()
     def generate(self, messages: list[dict], temperature: float = 0.7, max_tokens: int = 4096) -> dict:

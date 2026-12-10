@@ -188,8 +188,11 @@ def test_cached_control_reused(smoke_run):
     jobs = [r[0] for r in con.execute("SELECT job FROM reservations WHERE job LIKE 'ctl_root/%'")]
     root_children = [c for c in s.archive.all() if c.parent_ids[:1] == ["root"] and c.tier != "T0"]
     assert len(root_children) >= 2
-    # one control segment per horizon, shared by all children of the root
-    assert len(jobs) == len(set(jobs)) and len(jobs) <= 3
+    # the control is trained once per horizon and shared by all children of the root; extra
+    # segments only appear for compute-matched comparisons of candidates with a different FLOP cost
+    assert len(jobs) == len(set(jobs))
+    t1 = s.cfg.t1_tokens
+    assert sum(1 for j in jobs if j == f"ctl_root/to_{t1}") == 1
 
 
 def test_visualization_stamp(smoke_run, tmp_path):

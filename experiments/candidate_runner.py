@@ -146,6 +146,15 @@ def _train_cfg(env: RunnerEnv, override: Optional[dict] = None) -> TrainConfig:
 def run_job(job: dict, env: RunnerEnv) -> dict:
     t_start = time.time()
     kind = job["kind"]
+    if kind == "download_model":
+        # fetch the architect's weights onto the volume once (CPU container, cheap), so GPU
+        # time is never spent downloading
+        from huggingface_hub import snapshot_download
+        path = snapshot_download(job["repo"], cache_dir=job.get("cache_dir", "/vol/hf/hub"),
+                                 allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.tiktoken"])
+        size = sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
+        return {"kind": kind, "job_id": job.get("job_id"), "path": path, "bytes": size,
+                "runtime_s": time.time() - t_start}
     if kind == "prepare_data":
         from data_pipeline.prepare import prepare
         manifest = prepare(job["data_config"], job.get("out_dir") or env.data_dir, scale=job.get("scale", 1.0))
