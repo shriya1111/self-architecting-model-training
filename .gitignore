@@ -6,3 +6,4 @@ datasets/*
 !datasets/.gitkeep
 *.pt
 *.sqlite
+.venv/
