@@ -756,15 +756,9 @@ class Search:
                 if "proposals" in plan:
                     proposals = [Proposal.model_validate(p) for p in plan["proposals"]]
                 else:
-                    try:
-                        proposals = self.architect.propose(parent, self.archive,
-                                                           parent.evaluations.get("telemetry", {}),
-                                                           context, self.cfg.proposals_per_cycle)
-                    except BudgetError as e:
-                        self.log(f"architect budget exhausted: {e}")
+                    proposals = self.ask_architect(plan, parent, context, f"architect/{plan_key}")
+                    if proposals is None:   # architect budget exhausted
                         return
-                    plan["proposals"] = [p.model_dump() for p in proposals]
-                    self._save_state()
                 improved = False
                 for prop in proposals:
                     if prop.parent != parent.id and prop.parent not in self.archive:
@@ -793,6 +787,46 @@ class Search:
             if all(s["stale"] >= self.cfg.patience for s in self.state["branches"].values()):
                 self.log("improvements plateaued in every branch")
                 break
+
+    def ask_architect(self, plan: dict, parent: Candidate, context: dict, job_id: str):
+        """Journaled, detached architect call: survives pauses and never pays twice."""
+        if not hasattr(self.architect, "start"):
+            try:
+                props = self.architect.propose(parent, self.archive, parent.evaluations.get("telemetry", {}),
+                                               context, self.cfg.proposals_per_cycle)
+            except BudgetError as e:
+                self.log(f"architect budget exhausted: {e}")
+                return None
+        else:
+            if "architect_call" not in plan:
+                try:
+                    plan["architect_call"] = self.architect.start(
+                        parent, self.archive, parent.evaluations.get("telemetry", {}), context,
+                        self.cfg.proposals_per_cycle, job_id)
+                except BudgetError as e:
+                    self.log(f"architect budget exhausted: {e}")
+                    return None
+                self._save_state()
+            while True:
+                wait = 30.0
+                if self.deadline is not None:
+                    left = self.deadline - time.time()
+                    if left <= 0:
+                        raise StagePaused(job_id)
+                    wait = max(1.0, min(wait, left))
+                try:
+                    props = self.architect.finish(plan["architect_call"], wait)
+                except Exception as e:
+                    plan["architect_failed"] = str(e)
+                    plan["proposals"] = []
+                    self.log(f"architect call {job_id} failed (charged): {e}")
+                    self._save_state()
+                    return []
+                if props is not None:
+                    break
+        plan["proposals"] = [p.model_dump() for p in props]
+        self._save_state()
+        return props
 
     def reopen_branch(self) -> bool:
         """Revisit the most promising closed branch (unsuccessful ideas stay in the archive)."""

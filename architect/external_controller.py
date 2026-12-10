@@ -148,38 +148,72 @@ class ModalArchitect:
         return [{"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(user, default=str, indent=1)}]
 
-    def _call(self, messages) -> str:
-        if self.backend is not None:
-            return self.backend(messages, self.temperature, self.max_tokens)
-        from modal_app import architect_generate
-        return architect_generate(messages, model=self.model, gpu=self.gpu, temperature=self.temperature,
-                                  max_tokens=self.max_tokens,
-                                  timeout=int(self.max_cost_per_call / self.gpu_per_hour * 3600))
+    @property
+    def max_runtime_s(self) -> int:
+        """Hard runtime cap of one call (Modal timeout), derived from its reservation."""
+        return int(0.95 * self.max_cost_per_call / self.gpu_per_hour * 3600)
 
-    def propose(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict,
-                n: int = 2) -> list[Proposal]:
+    def _cost(self, elapsed: float) -> float:
+        # billed: wall time (cold start + inference) capped at the runtime limit, plus idle shutdown
+        return (min(elapsed, self.max_runtime_s + 60) + self.idle_billing_s) / 3600 * self.gpu_per_hour
+
+    def start(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int,
+              job_id: str) -> dict:
+        """Reserve the call's maximum cost and launch it detached. Returns a JSON-able handle."""
         res = None
         if self.ledger is not None:
-            res = self.ledger.reserve("architect_api", f"architect/{parent.id}", self.max_cost_per_call,
-                                      self.gpu_per_hour)
-        t0 = time.time()
+            res = self.ledger.reserve("architect_api", job_id, self.max_cost_per_call, self.gpu_per_hour)
+        handle = {"job_id": job_id, "parent": parent.id, "reservation": res.id if res else None,
+                  "started": time.time(), "context": context}
+        messages = self.build_messages(parent, archive, telemetry, context, n)
         try:
-            text = self._call(self.build_messages(parent, archive, telemetry, context, n))
+            if self.backend is not None:
+                handle["text"] = self.backend(messages, self.temperature, self.max_tokens)
+            else:
+                from modal_app import architect_spawn
+                handle["call_id"] = architect_spawn(messages, model=self.model, gpu=self.gpu,
+                                                    temperature=self.temperature, max_tokens=self.max_tokens,
+                                                    timeout=self.max_runtime_s)
         except Exception:
             if res is not None:
-                cost = (time.time() - t0 + self.idle_billing_s) / 3600 * self.gpu_per_hour
-                self.ledger.settle(res.id, cost, {"gpu": cost}, failed=True)
+                c = self._cost(time.time() - handle["started"])
+                self.ledger.settle(res.id, c, {"gpu": c}, failed=True)
             raise
-        cost = (time.time() - t0 + self.idle_billing_s) / 3600 * self.gpu_per_hour
-        if res is not None:
-            self.ledger.settle(res.id, cost, {"gpu": cost})
-        entry = {"time": time.time(), "parent": parent.id, "model": self.model, "cost": cost,
-                 "seconds": time.time() - t0, "context": context, "response": text}
+        return handle
+
+    def finish(self, handle: dict, timeout: float = 30.0) -> Optional[list[Proposal]]:
+        """Proposals if the call has finished, None while it is still running."""
+        text = handle.get("text")
+        if text is None:
+            from modal_app import architect_poll
+            try:
+                text = architect_poll(handle["call_id"], timeout)
+            except Exception:
+                if handle.get("reservation") and self.ledger is not None:
+                    c = self._cost(time.time() - handle["started"])
+                    self.ledger.settle(handle["reservation"], c, {"gpu": c}, failed=True)
+                raise
+            if text is None:
+                return None
+        cost = self._cost(time.time() - handle["started"])
+        if handle.get("reservation") and self.ledger is not None:
+            self.ledger.settle(handle["reservation"], cost, {"gpu": cost})
+        entry = {"time": time.time(), "parent": handle["parent"], "model": self.model, "cost": cost,
+                 "seconds": time.time() - handle["started"], "context": handle.get("context"), "response": text}
         self.log.append(entry)
         if self.log_path:  # the architect's full reasoning is kept for later analysis
             with open(self.log_path, "a") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
-        return parse_proposals(text, parent.id)
+        return parse_proposals(text, handle["parent"])
+
+    def propose(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict,
+                n: int = 2) -> list[Proposal]:
+        """Blocking convenience wrapper around start/finish."""
+        h = self.start(parent, archive, telemetry, context, n, f"architect/{parent.id}/{time.time():.0f}")
+        while True:
+            out = self.finish(h, 30.0)
+            if out is not None:
+                return out
 
 
 def parse_proposals(text: str, default_parent: str) -> list[Proposal]:

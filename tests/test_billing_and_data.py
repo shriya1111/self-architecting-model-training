@@ -276,3 +276,45 @@ def test_comparisons_and_replicates(tmp_path):
     p2 = Proposal(kind="modify", parent="root", ops=[{"op": "add_skip", "src": "block_0", "dst": "block_3"}])
     c2 = s.evaluate_candidate(s.t0(p2, None, 1), promote_best=False)
     assert c2.status == "rejected" and c2.checkpoint is not None
+
+
+def test_architect_call_survives_pause_without_paying_twice(tmp_path):
+    """A paused stage reattaches to the same architect call: one reservation, one charge."""
+    from architect.external_controller import ModalArchitect
+
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    calls = {"n": 0, "ready": False}
+
+    class SlowArchitect(ModalArchitect):
+        def start(self, *a, **k):
+            calls["n"] += 1
+            h = super().start(*a, **k)
+            h.pop("text", None)
+            h["call_id"] = "arch-1"
+            return h
+
+        def finish(self, handle, timeout=30.0):
+            if not calls["ready"]:
+                return None
+            handle["text"] = '{"proposals": [{"kind": "no_change"}]}'
+            return super().finish(handle, timeout)
+
+    s.architect = SlowArchitect(s.ledger, gpu_per_hour=2.0, max_cost_per_call=0.4,
+                                backend=lambda *a: "unused")
+    s.ledger.advance_phase("exploration")
+    parent = s.archive.get("root")
+    plan = {}
+    s.deadline = 0.0
+    with pytest.raises(StagePaused):
+        s.ask_architect(plan, parent, {}, "architect/1/b")
+    assert s.ledger.report()["pots"]["architect_api"]["reserved"] == 0.4
+    s.deadline = None
+    calls["ready"] = True
+    props = s.ask_architect(plan, parent, {}, "architect/1/b")
+    assert props[0].kind == "no_change" and calls["n"] == 1
+    pot = s.ledger.report()["pots"]["architect_api"]
+    assert pot["reserved"] == 0 and pot["spent"] <= 0.4
+    import sqlite3
+    rows = list(sqlite3.connect(s.ledger.path).execute(
+        "SELECT status FROM reservations WHERE pot='architect_api'"))
+    assert rows == [("settled",)]   # exactly one reservation, settled once

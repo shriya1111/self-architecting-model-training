@@ -126,11 +126,29 @@ class ArchitectLLM:
                 "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids)}
 
 
-def architect_generate(messages: list[dict], model: str, gpu: str = "L40S", temperature: float = 0.7,
-                       max_tokens: int = 4096, timeout: int = 900) -> str:
-    """Call the deployed architect class (no local app session needed)."""
-    cls = modal.Cls.from_name(APP_NAME, "ArchitectLLM").with_options(gpu=gpu, timeout=max(300, timeout))
-    return cls(model=model).generate.remote(messages, temperature, max_tokens)["text"]
+def architect_spawn(messages: list[dict], model: str, gpu: str = "L40S", temperature: float = 0.7,
+                    max_tokens: int = 4096, timeout: int = 450) -> str:
+    """Launch one architect call detached on the deployed app; returns its call id.
+
+    The container stops at `timeout` (the call's budget cap) and 10 s after the call."""
+    deploy()
+    cls = modal.Cls.from_name(APP_NAME, "ArchitectLLM").with_options(gpu=gpu, timeout=max(120, timeout))
+    return cls(model=model).generate.spawn(messages, temperature, max_tokens).object_id
+
+
+def architect_poll(call_id: str, timeout: float = 30.0):
+    """The architect's text if finished, None while running; raises if the call failed."""
+    fc = modal.FunctionCall.from_id(call_id)
+    try:
+        return fc.get(timeout=timeout)["text"]
+    except modal.exception.OutputExpiredError as e:
+        raise JobFailed(f"architect result {call_id} expired: {e}") from e
+    except modal.exception.FunctionTimeoutError as e:
+        raise JobFailed(f"architect call exceeded its runtime allowance: {e}") from e
+    except (modal.exception.TimeoutError, TimeoutError):
+        return None
+    except Exception as e:  # noqa: BLE001
+        raise JobFailed(f"{type(e).__name__}: {e}") from e
 
 
 _deployed = False
