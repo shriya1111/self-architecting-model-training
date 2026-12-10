@@ -21,8 +21,8 @@ compute:
   mem_gb_per_hour: 0.007992
   cpu_cores: 4          # must match GPU_CPU_CORES / GPU_MEM_MB in modal_app.py
   mem_gb: 32
-  cpu_job_cores: 4      # CPU-only jobs (root checkpoint, data preparation)
-  cpu_job_mem_gb: 32
+  cpu_job_cores: 8      # CPU-only jobs (root checkpoint, data preparation); matches CPU_JOB_* in modal_app.py
+  cpu_job_mem_gb: 48
   # Volume storage price per GB-month. null = usage is tracked and reported but
   # not charged; set it from Modal's pricing to charge the storage pot.
   storage_per_gb_month: null
@@ -31,7 +31,7 @@ compute:
 data:
   config: configs/data.yaml
   scale: 1.0
-  max_cost: 1.5         # reservation for the CPU data-preparation job
+  max_cost: 1.2         # reservation (and so runtime cap, ~1.5 h) for the CPU data-preparation job
 
 runner:
   data_dir: /vol/data

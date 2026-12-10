@@ -4,7 +4,7 @@ import pytest
 from data_pipeline.prepare import active_sources
 from evolution.archive import Archive, Candidate
 from experiments.budget import CostModel, Ledger
-from experiments.progressive_evaluation import DataMismatchError, Search, SearchConfig
+from experiments.progressive_evaluation import DataMismatchError, JobError, Search, SearchConfig, StagePaused
 from tests.conftest import tiny_spec
 
 
@@ -31,6 +31,19 @@ class FakeExecutor:
             return {**base, "metrics": m}
         return {**base, "evals": {str(job["tokens"]): m}, "trained_tokens": job["tokens"],
                 "train_flops": 1.0}
+
+    # detached interface: submit returns a call id, poll returns None while "running"
+    def submit(self, job):
+        cid = f"call-{len(self.jobs)}"
+        self.pending = getattr(self, "pending", {})
+        self.pending[cid] = job
+        return cid
+
+    def poll(self, call_id, timeout=30.0):
+        if getattr(self, "stay_running", 0) > 0:
+            self.stay_running -= 1
+            return None
+        return self.run(self.pending[call_id])
 
     def delete_checkpoint(self, p):
         pass
@@ -134,3 +147,50 @@ def test_code_source_disabled_renormalises_shares():
     assert set(a) == {"general", "math", "science"}
     assert sum(v["share"] for v in a.values()) == pytest.approx(1.0)
     assert a["general"]["share"] == pytest.approx(0.6 / 0.85)
+
+
+def test_interrupted_stage_resumes_without_paying_twice(tmp_path):
+    ex = FakeExecutor({"L40S": 1, "H100": 1})
+    s = make_search(tmp_path, ex)
+    s.ledger.advance_phase("calibration")
+    ex.stay_running = 10**6                      # the remote job is still running ...
+    s.deadline = 0.0                             # ... and the CLI's time is up
+    with pytest.raises(StagePaused):
+        s.run("calibration", {"job_id": "long", "kind": "evaluate"}, 0.5)
+    assert s.ledger.report()["pots"]["calibration"]["reserved"] == 0.5   # still held, not lost
+
+    # a new CLI process (e.g. after the laptop slept) reattaches to the same call
+    ex2 = FakeExecutor({"L40S": 1, "H100": 1})
+    ex2.pending = ex.pending
+    s2 = make_search(tmp_path, ex2)
+    out = s2.run("calibration", {"job_id": "long", "kind": "evaluate"}, 0.5)
+    assert out["metrics"]["val_loss"] == 3.0
+    rep = s2.ledger.report()["pots"]["calibration"]
+    assert rep["reserved"] == 0 and 0 < rep["spent"] < 0.5
+    n_jobs = len(ex2.jobs)
+    again = s2.run("calibration", {"job_id": "long", "kind": "evaluate"}, 0.5)   # finished: reused
+    assert again == out and len(ex2.jobs) == n_jobs
+    assert s2.ledger.report()["pots"]["calibration"]["spent"] == rep["spent"]
+
+
+def test_failed_job_is_not_retried_silently(tmp_path):
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}, fail_kind="evaluate"))
+    s.ledger.advance_phase("calibration")
+    with pytest.raises(JobError):
+        s.run("calibration", {"job_id": "bad", "kind": "evaluate"}, 0.5)
+    with pytest.raises(JobError):   # re-running the stage does not pay for the same failure again
+        s.run("calibration", {"job_id": "bad", "kind": "evaluate"}, 0.5)
+    assert s.ledger.report()["by_category"]["failed"] > 0
+
+
+def test_same_proposal_is_the_same_candidate(tmp_path):
+    from architect.proposal_validator import Proposal
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    root = s.archive.get("root")
+    root.params = 10**9
+    s.archive.put(root)
+    p = Proposal(kind="modify", parent="root", ops=[{"op": "set_mlp_width", "node": "block_1", "width": 192}])
+    c1 = s.t0(p, None, 1)
+    c2 = s.t0(Proposal.model_validate(p.model_dump()), None, 1)   # e.g. a resumed stage
+    assert c1 is not None and c2.id == c1.id
+    assert sum(1 for c in s.archive.all() if c.id.startswith("cand")) == 1

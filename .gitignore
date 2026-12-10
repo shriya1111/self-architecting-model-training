@@ -7,3 +7,4 @@ datasets/*
 *.pt
 *.sqlite
 .venv/
+runs_*.log

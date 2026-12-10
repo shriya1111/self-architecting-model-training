@@ -12,7 +12,11 @@ search_state.json, checkpoints), so a stage can be resumed after inspection.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import sqlite3
+import sys
+import time
 from pathlib import Path
 
 import torch
@@ -22,7 +26,7 @@ from architect.external_controller import ModalArchitect, ScriptedArchitect
 from evolution.archive import Archive
 from experiments.budget import CostModel, Ledger
 from experiments.candidate_runner import LocalExecutor, RunnerEnv, save_checkpoint
-from experiments.progressive_evaluation import Search, SearchConfig
+from experiments.progressive_evaluation import Search, SearchConfig, StagePaused
 from visualization.lineage_viz import render
 
 
@@ -105,12 +109,29 @@ def build(cfg_path: str):
     return cfg, search
 
 
+def ledger_status(s: Search) -> dict:
+    """Read-only: spend so far and any reservation still open (e.g. an interrupted job)."""
+    rep = s.ledger.report()
+    con = sqlite3.connect(s.ledger.path)
+    open_res = [dict(zip(("id", "pot", "job", "max_cost", "created"), r)) for r in
+                con.execute("SELECT id, pot, job, max_cost, created FROM reservations WHERE status='reserved'")]
+    journal = s.state.get("jobs", {})
+    for r in open_res:
+        r["in_job_journal"] = any(j.get("reservation") == r["id"] for j in journal.values())
+    return {"spent": rep["spent"], "by_category": {k: v for k, v in rep["by_category"].items() if v},
+            "pots": {k: {"spent": v["spent"], "reserved": v["reserved"], "available": v["available"]}
+                     for k, v in rep["pots"].items()},
+            "open_reservations": open_res}
+
+
 def prepare_data(cfg: dict, s: Search) -> dict:
     """Build the fixed training mixture on a Modal CPU container (billed to the storage pot)."""
     d = cfg["data"]
     data_cfg = load_config(d["config"])
     gated = any(src.get("enabled", True) and src.get("gated") for src in data_cfg["sources"].values())
-    job = {"job_id": "setup/prepare_data", "kind": "prepare_data", "data_config": data_cfg,
+    tag = hashlib.sha256(json.dumps([data_cfg, d.get("scale", 1.0), cfg["runner"]["data_dir"]],
+                                    sort_keys=True).encode()).hexdigest()[:8]
+    job = {"job_id": f"setup/prepare_data/{tag}", "kind": "prepare_data", "data_config": data_cfg,
            "out_dir": cfg["runner"]["data_dir"], "scale": d.get("scale", 1.0), "needs_hf_secret": gated}
     out = s.run("storage", job, d.get("max_cost", 1.5), gpu="cpu")
     m = out["manifest"]
@@ -139,10 +160,26 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--stage", default="all",
-                    choices=["setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate",
+                    choices=["ledger", "setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate",
                              "baseline", "final", "report", "all"])
+    ap.add_argument("--max-minutes", type=float, default=None,
+                    help="pause (exit code 3) after this many minutes; remote jobs keep running")
     args = ap.parse_args(argv)
     cfg, s = build(args.config)
+    if args.max_minutes:
+        s.deadline = time.time() + 60 * args.max_minutes
+    try:
+        _run_stages(args, cfg, s)
+    except StagePaused as e:
+        print(f"PAUSED: job {e} is still running on Modal. Run the same command again to resume; "
+              "finished jobs are reused and running jobs are reattached (nothing is paid twice).")
+        sys.exit(3)
+    finally:
+        if hasattr(s.ex, "close"):
+            s.ex.close()
+
+
+def _run_stages(args, cfg, s):
     stages = ["setup", "data", "calibrate", "explore", "confirm", "freeze", "consolidate", "baseline", "final",
               "report"]
     todo = stages if args.stage == "all" else [args.stage]
@@ -164,6 +201,8 @@ def main(argv=None):
                     from model.architecture_spec import ArchitectureSpec
                     spec = ArchitectureSpec.from_dict(out["spec"])
                 s.register_root(path, spec)
+        elif st == "ledger":
+            print(json.dumps(ledger_status(s), indent=1))
         elif st == "data":
             if cfg.get("data"):
                 print(json.dumps(prepare_data(cfg, s), indent=1))

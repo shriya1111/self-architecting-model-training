@@ -6,6 +6,7 @@ baseline -> final evaluation. Every paid job goes through the shared ledger.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import time
@@ -58,6 +59,14 @@ class DataMismatchError(RuntimeError):
     """A job trained on a different dataset than the one locked for this project."""
 
 
+class StagePaused(RuntimeError):
+    """The CLI's time limit was reached while a remote job keeps running; re-run to resume."""
+
+
+class JobError(RuntimeError):
+    """A remote job failed (it has been charged)."""
+
+
 class Search:
     def __init__(self, workdir: str | Path, ledger: Ledger, archive: Archive, executor, architect,
                  cost_models: dict[str, CostModel] | CostModel, cfg: SearchConfig, tokens_per_s: float,
@@ -77,6 +86,8 @@ class Search:
         self.gpu = gpu or next(iter(self.cost_models))
         self.tokens_per_s = tokens_per_s
         self.eval_overhead_s = eval_overhead_s
+        self.deadline: Optional[float] = None   # wall-clock time at which the CLI pauses (jobs keep running)
+        self.startup_allowance_s = 180.0          # billed container start-up when reattaching
         self.rng = random.Random(cfg.seed)
         self.state_path = self.dir / "search_state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
@@ -121,35 +132,75 @@ class Search:
         return 1.25 * secs / 3600 * self.cm.rate_per_hour + 0.001
 
     def run(self, pot: str, job: dict, max_cost: float, gpu: Optional[str] = None) -> dict:
-        """Reserve -> run with a runtime cap -> settle with the measured cost.
+        """Reserve -> launch detached -> wait -> settle with the measured cost.
 
-        Billing is wall-clock time (container start-up included) x (GPU + CPU + RAM) rate of
-        the machine type the job ran on; failed jobs are charged too. gpu="cpu" runs on a
-        CPU-only container.
+        Every job is recorded in a journal (search_state.json) with its Modal call id and
+        ledger reservation, so an interrupted stage resumes when re-run: finished jobs
+        return their stored result and running jobs are reattached; nothing is paid twice.
+
+        Billing is the job's run time (container start-up allowance and idle shutdown
+        included, capped at the time actually elapsed) x (GPU + CPU + RAM) rate of the
+        machine type it ran on. Failed jobs are charged too. gpu="cpu" is a CPU-only container.
         """
-        gpu = gpu or self.gpu
-        cm = self.cpu_cm if gpu == "cpu" else self.cost_models[gpu]
-        job["gpu"] = gpu
-        res = self.ledger.reserve(pot, job["job_id"], max_cost, cm.rate_per_hour)
-        job["max_runtime_s"] = res.max_runtime_s
-        t0 = time.time()
-        try:
-            out = self.ex.run(job)
-        except Exception as e:
-            cost = cm.cost(time.time() - t0 + getattr(self.ex, "idle_billing_s", 0))
-            self.ledger.settle(res.id, sum(cost.values()), cost, failed=True)
-            self.log(f"job {job['job_id']} failed on {gpu}: {e}")
-            self.account_storage()
-            raise
-        wall = time.time() - t0
-        cost = cm.cost(wall + getattr(self.ex, "idle_billing_s", 0))
-        self.ledger.settle(res.id, sum(cost.values()), cost)
+        jid = job["job_id"]
+        journal = self.state.setdefault("jobs", {})
+        rec = journal.get(jid)
+        if rec and rec["status"] == "done":
+            return rec["out"]
+        if rec and rec["status"] == "failed":
+            raise JobError(f"job {jid} already failed: {rec.get('error')}")
+        if rec is None:
+            gpu = gpu or self.gpu
+            cm = self.cpu_cm if gpu == "cpu" else self.cost_models[gpu]
+            job["gpu"] = gpu
+            res = self.ledger.reserve(pot, jid, max_cost, cm.rate_per_hour)
+            job["max_runtime_s"] = res.max_runtime_s
+            try:
+                call_id = self.ex.submit(job)
+            except Exception as e:
+                self.ledger.settle(res.id, 0.0, {"failed": 0.0}, failed=True)
+                self.log(f"job {jid} could not be launched: {e}")
+                raise
+            rec = {"status": "running", "call_id": call_id, "reservation": res.id, "gpu": gpu, "pot": pot,
+                   "started": time.time(), "max_runtime_s": res.max_runtime_s}
+            journal[jid] = rec
+            self._save_state()
+        cm = self.cpu_cm if rec["gpu"] == "cpu" else self.cost_models[rec["gpu"]]
+        idle = getattr(self.ex, "idle_billing_s", 0)
+        while True:
+            wait = 30.0
+            if self.deadline is not None:
+                left = self.deadline - time.time()
+                if left <= 0:
+                    raise StagePaused(jid)
+                wait = max(1.0, min(wait, left))
+            try:
+                out = self.ex.poll(rec["call_id"], wait)
+            except Exception as e:
+                elapsed = min(time.time() - rec["started"], (rec["max_runtime_s"] or 0) + 300)
+                cost = cm.cost(elapsed + idle)
+                self.ledger.settle(rec["reservation"], sum(cost.values()), cost, failed=True)
+                rec.update(status="failed", error=f"{type(e).__name__}: {e}", cost=sum(cost.values()))
+                self.log(f"job {jid} failed on {rec['gpu']}: {e}")
+                self.account_storage()
+                raise JobError(f"job {jid} failed: {e}") from e
+            if out is not None:
+                break
+        elapsed = time.time() - rec["started"]
+        if out.get("runtime_s") is not None:
+            # if this machine was offline the job may have finished long ago: bill its own
+            # run time plus a container start-up allowance, never more than the elapsed time
+            elapsed = min(elapsed, out["runtime_s"] + self.startup_allowance_s)
+        cost = cm.cost(elapsed + idle)
+        self.ledger.settle(rec["reservation"], sum(cost.values()), cost)
         out["cost"] = sum(cost.values())
-        out["wall_s"] = wall
+        out["wall_s"] = elapsed
+        rec.update(status="done", out=out, cost=out["cost"])
         if out.get("ckpt_bytes") and job.get("out_ckpt"):
             self.state.setdefault("storage", {}).setdefault("files", {})[job["out_ckpt"]] = out["ckpt_bytes"]
         self.account_storage()
         self.check_data(out, job)
+        self._save_state()
         return out
 
     # ------------------------------------------------------------- data lock
@@ -327,11 +378,20 @@ class Search:
         return {"exploration": "exploration", "confirmation": "confirmation"}.get(self.ledger.phase(), "exploration")
 
     # ----------------------------------------------------- candidate tiers
+    @staticmethod
+    def proposal_key(proposal: Proposal) -> str:
+        d = proposal.model_dump()
+        return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
     def t0(self, proposal: Proposal, branch: Optional[str], generation: int) -> Optional[Candidate]:
-        r = validate_proposal(proposal, self.archive, self.limits(), self.cfg.min_novelty)
         if proposal.kind == "no_change":
             self.log(f"architect chose NO_CHANGE for {proposal.parent}")
             return None
+        key = self.proposal_key(proposal)
+        for existing in self.archive.all():  # resuming: the same proposal is the same candidate
+            if (existing.proposal or {}).get("_key") == key:
+                return None if existing.status == "rejected_t0" else existing
+        r = validate_proposal(proposal, self.archive, self.limits(), self.cfg.min_novelty)
         cid = self.archive.next_id("cand")
         parent = self.archive.get(proposal.parent)
         spec = r.spec or parent.spec
@@ -341,7 +401,7 @@ class Search:
                       modifications=proposal.ops or ([{"op": "new_graph"}] if proposal.kind == "new_graph" else
                                                      [{"op": "crossover", "with": proposal.crossover_with,
                                                        "take": proposal.take_from_b}] if proposal.kind == "crossover" else []),
-                      proposal=proposal.model_dump(), migration_label=r.migration_label,
+                      proposal={**proposal.model_dump(), "_key": key}, migration_label=r.migration_label,
                       migration_notes=r.migration_notes, params=r.params, inference_flops_per_token=r.flops_per_token,
                       status="proposed" if r.ok else "rejected_t0", status_reason=r.reason, tier="T0")
         for p in ("A", "B", "C"):
@@ -365,7 +425,7 @@ class Search:
         self.archive.put(c, "t1_start")
         try:
             out = self.run(self.pot(), job, self.est_cost(self.cfg.t1_tokens, 2, ratio))
-        except BudgetError:
+        except (BudgetError, StagePaused):
             raise
         except Exception as e:
             c.status, c.status_reason = "failed", f"T1 job failed: {e}"
@@ -510,28 +570,44 @@ class Search:
             if self.trained_count() >= self.cfg.max_trained_candidates or not self.can_afford_t1():
                 self.log("exploration allocation exhausted or candidate target reached")
                 break
-            self.state["cycle"] += 1
+            cycle = self.state["cycle"] + 1
+            plans = self.state.setdefault("cycle_plans", {})
             for b in active:
+                plan_key = f"{cycle}/{b}"
+                plan = plans.get(plan_key, {})
+                if plan.get("done"):
+                    continue  # resumed: this branch already finished this cycle
                 if not self.can_afford_t1():
                     break
-                pick = select_parent(self.archive, self.rng, active_branches=[b],
-                                     root_flops=self.state["root_flops_fwd"])
-                if pick is None:
-                    continue
-                parent = self.archive.get(pick.id)
-                if parent.checkpoint is None:
-                    continue
+                if "parent" in plan:
+                    parent = self.archive.get(plan["parent"])
+                else:
+                    pick = select_parent(self.archive, self.rng, active_branches=[b],
+                                         root_flops=self.state["root_flops_fwd"])
+                    if pick is None:
+                        continue
+                    parent = self.archive.get(pick.id)
+                    if parent.checkpoint is None:
+                        continue
+                    plan = plans[plan_key] = {"parent": parent.id}
+                    self._save_state()
                 context = {"lessons": self.lessons(), "branches": active,
                            "max_iterations": self.cfg.max_iterations, "max_param_growth": self.cfg.max_param_growth,
                            "remaining": {"exploration_dollars": round(self.ledger.available("exploration"), 2),
                                          "approx_T1_cost": round(self.est_cost(self.cfg.t1_tokens, 2), 3),
                                          "trained_candidates_left": self.cfg.max_trained_candidates - self.trained_count()}}
-                try:
-                    proposals = self.architect.propose(parent, self.archive, parent.evaluations.get("telemetry", {}),
-                                                       context, self.cfg.proposals_per_cycle)
-                except BudgetError as e:
-                    self.log(f"architect budget exhausted: {e}")
-                    return
+                if "proposals" in plan:
+                    proposals = [Proposal.model_validate(p) for p in plan["proposals"]]
+                else:
+                    try:
+                        proposals = self.architect.propose(parent, self.archive,
+                                                           parent.evaluations.get("telemetry", {}),
+                                                           context, self.cfg.proposals_per_cycle)
+                    except BudgetError as e:
+                        self.log(f"architect budget exhausted: {e}")
+                        return
+                    plan["proposals"] = [p.model_dump() for p in proposals]
+                    self._save_state()
                 improved = False
                 for prop in proposals:
                     if prop.parent != parent.id and prop.parent not in self.archive:
@@ -545,12 +621,18 @@ class Search:
                                                    c.points["C"].candidate.val_loss < best.points["C"].candidate.val_loss):
                         self.state["branches"][b]["best"] = c.id
                         improved = True
+                improved = improved or self.state["branches"][b]["best"] in [
+                    c.id for c in self.archive.all() if (c.proposal or {}).get("_key") in
+                    {self.proposal_key(p) for p in proposals} and c.status == "promoted"]
                 st = self.state["branches"][b]
                 st["stale"] = 0 if improved else st["stale"] + 1
+                plan["done"] = True
                 if st["stale"] >= self.cfg.patience:
                     st["active"] = False
                     self.log(f"branch {b} closed after {st['stale']} generations without improvement")
                 self._save_state()
+            self.state["cycle"] = cycle  # only a fully finished cycle counts
+            self._save_state()
             if all(s["stale"] >= self.cfg.patience for s in self.state["branches"].values()):
                 self.log("improvements plateaued in every branch")
                 break

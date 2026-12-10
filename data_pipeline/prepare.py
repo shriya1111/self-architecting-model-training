@@ -19,6 +19,7 @@ import hashlib
 import itertools
 import json
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -39,15 +40,36 @@ def stream_docs(src: dict):
             yield text
 
 
-def tokenize_until(docs, tok, n_tokens: int, eos: int) -> tuple[np.ndarray, int]:
+class TokenizedDocs:
+    """Tokenises a document stream in batches (the fast tokenizer parallelises a batch
+    across all cores) and hands out one document at a time, so consecutive splits
+    still take consecutive, non-overlapping documents."""
+
+    def __init__(self, docs, tok, eos: int, batch: int = 512):
+        self.docs, self.tok, self.eos, self.batch = iter(docs), tok, eos, batch
+        self.buf: list[list[int]] = []
+        self.exhausted = False
+
+    def next(self):
+        if not self.buf and not self.exhausted:
+            texts = list(itertools.islice(self.docs, self.batch))
+            if not texts:
+                self.exhausted = True
+            else:
+                ids = self.tok(texts, add_special_tokens=False).input_ids
+                self.buf = [x + [self.eos] for x in reversed(ids)]
+        return self.buf.pop() if self.buf else None
+
+
+def tokenize_until(docs: TokenizedDocs, n_tokens: int) -> tuple[np.ndarray, int]:
     out, total, used = [], 0, 0
-    for d in docs:
-        ids = tok(d, add_special_tokens=False).input_ids + [eos]
+    while total < n_tokens:
+        ids = docs.next()
+        if ids is None:
+            break
         out.append(np.asarray(ids, dtype=np.uint32))
         total += len(ids)
         used += 1
-        if total >= n_tokens:
-            break
     arr = np.concatenate(out) if out else np.zeros(0, np.uint32)
     return arr[:n_tokens], used
 
@@ -149,14 +171,16 @@ def prepare(cfg: dict, out: str | Path, scale: float = 1.0) -> dict:
     train_parts, select_parts, test_parts, mixture = [], [], [], {}
     for name, src in srcs.items():
         share = src["share"]
-        docs = stream_docs(src)
-        sel, n1 = tokenize_until(docs, tok, int(held["select"] * share), eos)
-        tst, n2 = tokenize_until(docs, tok, int(held["test"] * share), eos)
-        dom, n3 = tokenize_until(docs, tok, held["domain"], eos)
+        docs = TokenizedDocs(stream_docs(src), tok, eos)
+        sel, n1 = tokenize_until(docs, int(held["select"] * share))
+        tst, n2 = tokenize_until(docs, int(held["test"] * share))
+        dom, n3 = tokenize_until(docs, held["domain"])
         if src.get("retention"):
-            ret, _ = tokenize_until(docs, tok, held["retention"], eos)
+            ret, _ = tokenize_until(docs, held["retention"])
             write_tokens(out / "retention.bin", ret, {"source": name})
-        tr, n4 = tokenize_until(docs, tok, int(total_train * share), eos)
+        t0 = time.time()
+        tr, n4 = tokenize_until(docs, int(total_train * share))
+        print(f"  {name}: {len(tr) / max(time.time() - t0, 1e-9):,.0f} train tokens/s", flush=True)
         write_tokens(out / f"domain_{name}.bin", dom, {"source": name})
         select_parts.append(sel)
         test_parts.append(tst)

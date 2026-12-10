@@ -290,9 +290,26 @@ class LocalExecutor:
 
     def __init__(self, env: RunnerEnv):
         self.env = env
+        self._results: dict = {}
 
     def run(self, job: dict) -> dict:
         return run_job(job, self.env)
+
+    # same submit/poll interface as ModalExecutor (runs synchronously here)
+    def submit(self, job: dict) -> str:
+        import uuid
+        cid = uuid.uuid4().hex
+        try:
+            self._results[cid] = ("ok", run_job(job, self.env))
+        except Exception as e:  # noqa: BLE001
+            self._results[cid] = ("err", e)
+        return cid
+
+    def poll(self, call_id: str, timeout: float = 30.0):
+        kind, val = self._results.pop(call_id)
+        if kind == "err":
+            raise val
+        return val
 
     def delete_checkpoint(self, path):
         delete_checkpoint(path)

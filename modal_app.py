@@ -60,7 +60,7 @@ def stop():
 # Container sizes are explicit so the ledger can bill them exactly (GPU + CPU + RAM).
 # Keep these in sync with `compute.cpu_cores` / `compute.mem_gb` in the project config.
 GPU_CPU_CORES, GPU_MEM_MB = 4.0, 32768
-CPU_JOB_CORES, CPU_JOB_MEM_MB = 4.0, 32768
+CPU_JOB_CORES, CPU_JOB_MEM_MB = 8.0, 49152   # batched tokenisation uses every core
 HF_SECRET = "huggingface-secret"   # holds HF_TOKEN; only attached when gated data is enabled
 
 
@@ -123,13 +123,33 @@ class ArchitectLLM:
 
 def architect_generate(messages: list[dict], model: str, gpu: str = "L40S", temperature: float = 0.7,
                        max_tokens: int = 4096, timeout: int = 900) -> str:
-    ensure_running()
-    cls = ArchitectLLM.with_options(gpu=gpu, timeout=max(300, timeout))
+    """Call the deployed architect class (no local app session needed)."""
+    cls = modal.Cls.from_name(APP_NAME, "ArchitectLLM").with_options(gpu=gpu, timeout=max(300, timeout))
     return cls(model=model).generate.remote(messages, temperature, max_tokens)["text"]
 
 
+_deployed = False
+
+
+def deploy() -> None:
+    """Deploy (or update) the app so jobs run detached from this machine."""
+    global _deployed
+    if not _deployed:
+        with modal.enable_output():
+            app.deploy(name=APP_NAME)
+        _deployed = True
+
+
+class JobFailed(RuntimeError):
+    pass
+
+
 class ModalExecutor:
-    """Same interface as LocalExecutor; the GPU type is chosen per job (calibration picks it)."""
+    """Launches jobs on the deployed app and reattaches to them by call id.
+
+    Jobs keep running if this machine sleeps, loses its network or the CLI is
+    stopped; re-running the stage reattaches instead of paying twice.
+    """
 
     idle_billing_s = IDLE_S
 
@@ -137,30 +157,52 @@ class ModalExecutor:
         self.env = asdict(env)
         self.gpu = gpu
 
-    def _ensure(self):
-        ensure_running()
-
-    def run(self, job: dict) -> dict:
-        self._ensure()
+    def submit(self, job: dict) -> str:
+        deploy()
         # Modal stops the container at the job's allowance (runtime cap from the ledger reservation)
         timeout = int(min(max(job.get("max_runtime_s") or 3600, 120), 24 * 3600))
         gpu = job.get("gpu") or self.gpu
         secrets = [modal.Secret.from_name(HF_SECRET)] if job.get("needs_hf_secret") else []
         if gpu == "cpu":
-            fn = run_job_cpu.with_options(timeout=timeout, secrets=secrets)
+            fn = modal.Function.from_name(APP_NAME, "run_job_cpu").with_options(timeout=timeout, secrets=secrets)
         else:
-            fn = run_job_remote.with_options(gpu=gpu, timeout=timeout, secrets=secrets)
-        return fn.remote(job, self.env)
+            fn = modal.Function.from_name(APP_NAME, "run_job_remote").with_options(gpu=gpu, timeout=timeout,
+                                                                                    secrets=secrets)
+        return fn.spawn(job, self.env).object_id
+
+    def poll(self, call_id: str, timeout: float = 30.0):
+        """Result if finished, None if still running; raises JobFailed if the call failed."""
+        fc = modal.FunctionCall.from_id(call_id)
+        try:
+            return fc.get(timeout=timeout)
+        except modal.exception.OutputExpiredError as e:      # subclass of modal TimeoutError: check first
+            raise JobFailed(f"result of {call_id} expired: {e}") from e
+        except modal.exception.FunctionTimeoutError as e:    # the job hit its runtime cap
+            raise JobFailed(f"job exceeded its runtime allowance: {e}") from e
+        except (modal.exception.TimeoutError, TimeoutError):  # not finished yet
+            return None
+        except Exception as e:  # noqa: BLE001 - remote exception or container crash
+            raise JobFailed(f"{type(e).__name__}: {e}") from e
+
+    def cancel(self, call_id: str) -> None:
+        modal.FunctionCall.from_id(call_id).cancel()
+
+    def run(self, job: dict) -> dict:
+        call_id = self.submit(job)
+        while True:
+            out = self.poll(call_id, 60)
+            if out is not None:
+                return out
 
     def delete_checkpoint(self, path):
         if path:
-            self._ensure()
-            storage_op.remote("delete", path)
+            deploy()
+            modal.Function.from_name(APP_NAME, "storage_op").remote("delete", path)
 
     def drop_optimizer_state(self, path):
         if path:
-            self._ensure()
-            storage_op.remote("drop_opt", path)
+            deploy()
+            modal.Function.from_name(APP_NAME, "storage_op").remote("drop_opt", path)
 
     def close(self):
         stop()
