@@ -1,0 +1,626 @@
+"""Branching evolutionary search with progressive evaluation (T0-T4).
+
+Stages (doc section 9): calibration -> initial experiments -> healing ->
+branching evolution -> confirmation -> freeze -> consolidation -> matched
+baseline -> final evaluation. Every paid job goes through the shared ledger.
+"""
+from __future__ import annotations
+
+import json
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from statistics import pstdev
+from typing import Optional
+
+from architect.proposal_validator import Proposal, validate_proposal
+from evolution.archive import Archive, Candidate, PointMetrics, PointPair
+from evolution.lineage import ancestors, lineage_totals, novelty, search_overhead
+from evolution.parent_selection import SelectionWeights, score_parents, select_parent
+from experiments.budget import BudgetError, CostModel, Ledger, consolidation_token_budget
+from model.architecture_spec import ArchitectureSpec
+from model.graph_validator import ResourceLimits, estimate
+
+
+@dataclass
+class SearchConfig:
+    # progressive horizons (tokens); replaced by calibration-derived values
+    t1_tokens: int = 1_000_000
+    t2_tokens: int = 5_000_000
+    t3_tokens: int = 10_000_000
+    max_branches: int = 3
+    proposals_per_cycle: int = 2
+    max_cycles: int = 20
+    patience: int = 2                      # generations without improvement before a branch closes
+    max_trained_candidates: int = 10       # soft target; measured cost decides (FIX 3)
+    min_novelty: float = 0.01
+    noise_multiplier: float = 2.0          # accept gaps beyond k x calibrated noise
+    min_threshold: float = 0.002
+    retention_tolerance: float = 0.02      # max allowed retention-loss excess over the control
+    max_param_growth: float = 0.25
+    max_iterations: int = 4
+    dim_multiple: int = 64
+    confirm_top: int = 2
+    confirm_second_seed: bool = True
+    consolidation_margin: float = 0.10
+    distill: bool = False
+    max_consolidation_tokens: Optional[int] = None  # cap (smoke tests); None = use the whole protected pot
+    flops_seq_len: int = 1024              # sequence length used for every FLOP estimate
+    ckpt_root: Optional[str] = None        # e.g. /vol/checkpoints when jobs run on Modal
+    seed: int = 0
+    mock_results: bool = False             # True for CPU smoke runs: results are not experimental
+    initial_experiments: list = field(default_factory=list)  # Stage 2 proposals (dicts)
+
+
+class Search:
+    def __init__(self, workdir: str | Path, ledger: Ledger, archive: Archive, executor, architect,
+                 cost_model: CostModel, cfg: SearchConfig, tokens_per_s: float, eval_overhead_s: float = 60.0):
+        self.dir = Path(workdir)
+        self.ckpt_dir = Path(cfg.ckpt_root) if cfg.ckpt_root else self.dir / "checkpoints"
+        if not cfg.ckpt_root:
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+        self.ledger, self.archive, self.ex, self.architect = ledger, archive, executor, architect
+        self.cm, self.cfg = cost_model, cfg
+        self.tokens_per_s = tokens_per_s
+        self.eval_overhead_s = eval_overhead_s
+        self.rng = random.Random(cfg.seed)
+        self.state_path = self.dir / "search_state.json"
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
+            "branches": {}, "threshold": None, "noise": None, "lessons": [], "cycle": 0,
+            "root_flops_train": None, "root_flops_fwd": None, "winner": None, "log": []}
+
+    # ----------------------------------------------------------------- utils
+    def _save_state(self):
+        self.state_path.write_text(json.dumps(self.state, indent=1, default=str))
+
+    def log(self, msg: str):
+        self.state["log"].append(f"{time.strftime('%H:%M:%S')} {msg}")
+        self._save_state()
+
+    @property
+    def source(self):
+        return "mock" if self.cfg.mock_results else "measured"
+
+    def limits(self) -> ResourceLimits:
+        root = self.archive.get("root")
+        return ResourceLimits(max_params=int(root.params * (1 + self.cfg.max_param_growth)),
+                              max_iterations=self.cfg.max_iterations, dim_multiple=self.cfg.dim_multiple,
+                              seq_len=self.cfg.flops_seq_len)
+
+    def est_cost(self, tokens: float, n_evals: int = 1, flops_ratio: float = 1.0) -> float:
+        secs = tokens * flops_ratio / self.tokens_per_s + n_evals * self.eval_overhead_s
+        return 1.25 * secs / 3600 * self.cm.rate_per_hour + 0.001
+
+    def run(self, pot: str, job: dict, max_cost: float) -> dict:
+        """Reserve -> run with a runtime cap -> settle with the measured cost."""
+        res = self.ledger.reserve(pot, job["job_id"], max_cost, self.cm.rate_per_hour)
+        job["max_runtime_s"] = res.max_runtime_s
+        t0 = time.time()
+        try:
+            out = self.ex.run(job)
+        except Exception as e:
+            cost = self.cm.cost(time.time() - t0)
+            self.ledger.settle(res.id, sum(cost.values()), cost, failed=True)
+            self.log(f"job {job['job_id']} failed: {e}")
+            raise
+        wall = time.time() - t0
+        cost = self.cm.cost(wall)
+        self.ledger.settle(res.id, sum(cost.values()), cost)
+        out["cost"] = sum(cost.values())
+        out["wall_s"] = wall
+        return out
+
+    def pm(self, m: dict, tokens: int = 0, flops: float = 0.0, cost: float = 0.0, run_id=None) -> PointMetrics:
+        return PointMetrics(val_loss=m.get("val_loss"), retention=m.get("retention_loss"), tokens=tokens,
+                            flops=flops, cost=cost, run_id=run_id, source=self.source,
+                            benchmarks={k: v for k, v in m.items() if k.startswith("domain_")})
+
+    def lineage_offset(self, cid: str) -> int:
+        """Data cursor: tokens consumed along the primary-parent chain."""
+        return int(sum(c.tokens_trained for c in ancestors(self.archive, cid)))
+
+    def current_metrics(self, cid: str) -> dict:
+        return self.archive.get(cid).evaluations.get("current", {})
+
+    # ----------------------------------------------------- stage 0 / 1
+    def register_root(self, root_ckpt: str, spec: ArchitectureSpec) -> Candidate:
+        est = estimate(spec, self.cfg.flops_seq_len)
+        root = Candidate(id="root", spec=spec.to_dict(), fingerprint=spec.fingerprint(), checkpoint=root_ckpt,
+                         status="root", params=est.params, inference_flops_per_token=est.flops_per_token_fwd)
+        self.archive.put(root, "register_root")
+        self.state["root_flops_train"] = est.flops_per_token_train
+        self.state["root_flops_fwd"] = est.flops_per_token_fwd
+        self._save_state()
+        return root
+
+    def calibrate(self, n_seeds: int = 3) -> dict:
+        """Stage 1: measure throughput/overheads, then T1-length control noise across seeds."""
+        self.ledger.advance_phase("calibration")
+        root = self.archive.get("root")
+        out = self.run("calibration", {"job_id": "calibrate/throughput", "kind": "calibrate",
+                                       "ckpt": root.checkpoint, "tokens": min(self.cfg.t1_tokens, 2_000_000),
+                                       "scratch_ckpt": str(self.ckpt_dir / "_calib")},
+                       self.est_cost(min(self.cfg.t1_tokens, 2_000_000), 2) * 2)
+        self.tokens_per_s = out["tokens_per_s"]
+        self.eval_overhead_s = out["eval_seconds"] + out["load_seconds"] + out["save_seconds"]
+        ev = self.run("calibration", {"job_id": "calibrate/root_eval", "kind": "evaluate", "ckpt": root.checkpoint,
+                                      "telemetry": True}, self.est_cost(0, 1))
+        root.evaluations["current"] = ev["metrics"]
+        root.evaluations["telemetry"] = ev.get("telemetry", {})
+        root.cost += out["cost"] + ev["cost"]
+        self.archive.put(root, "root_eval")
+        # noise: the unchanged model healed with different data offsets
+        losses, rets = [], []
+        for s in range(n_seeds):
+            r = self.run("calibration", {"job_id": f"calibrate/noise_{s}", "kind": "extend",
+                                         "parent_ckpt": root.checkpoint, "tokens": self.cfg.t1_tokens,
+                                         "offset": 3 * self.cfg.t1_tokens * (s + 1), "train": {}},
+                         self.est_cost(self.cfg.t1_tokens, 1))
+            e = r["evals"][str(self.cfg.t1_tokens)] if str(self.cfg.t1_tokens) in r["evals"] else list(r["evals"].values())[-1]
+            losses.append(e["val_loss"])
+            rets.append(e["retention_loss"])
+        noise = pstdev(losses) if len(losses) > 1 else 0.0
+        self.state["noise"] = {"val_loss_std": noise, "retention_std": pstdev(rets) if len(rets) > 1 else 0.0,
+                               "samples": losses}
+        self.state["threshold"] = max(self.cfg.noise_multiplier * noise, self.cfg.min_threshold)
+        self.state["calibration"] = {"tokens_per_s": self.tokens_per_s, "eval_overhead_s": self.eval_overhead_s,
+                                     "peak_mem_gb": out.get("peak_mem_gb"), "ckpt_bytes": out.get("ckpt_bytes"),
+                                     "cost_per_million_tokens": 1e6 / self.tokens_per_s / 3600 * self.cm.rate_per_hour}
+        self.log(f"calibrated: {self.tokens_per_s:.0f} tok/s, noise std {noise:.4f}, "
+                 f"acceptance threshold {self.state['threshold']:.4f}")
+        self._save_state()
+        return self.state["calibration"]
+
+    # ------------------------------------------------------------- controls
+    def control(self, parent_id: str, upto: int) -> Candidate:
+        """FIX 2: one cached control per parent, extended lazily to the needed horizon."""
+        cid = f"ctl_{parent_id}"
+        parent = self.archive.get(parent_id)
+        if cid in self.archive:
+            ctl = self.archive.get(cid)
+        else:
+            ctl = Candidate(id=cid, parent_ids=[parent_id], spec=parent.spec, fingerprint=parent.fingerprint,
+                            status="control", branch=parent.branch, generation=parent.generation)
+        if ctl.tokens_trained >= upto:
+            return ctl
+        start = ctl.tokens_trained
+        horizons = [h for h in (self.cfg.t1_tokens, self.cfg.t1_tokens + self.cfg.t2_tokens,
+                                self.cfg.t1_tokens + self.cfg.t2_tokens + self.cfg.t3_tokens) if start < h <= upto]
+        src = ctl.checkpoint if ctl.checkpoint else parent.checkpoint
+        out = self.run(self.pot(), {"job_id": f"{cid}/to_{upto}", "kind": "extend", "parent_ckpt": src,
+                                    "tokens": upto - start, "offset": self.lineage_offset(parent_id) + start,
+                                    "eval_at": [h - start for h in horizons],
+                                    "out_ckpt": str(self.ckpt_dir / cid)},
+                       self.est_cost(upto - start, len(horizons)))
+        for h in horizons:
+            ctl.evaluations[f"tokens_{h}"] = out["evals"][str(h - start)]
+        ctl.tokens_trained = start + out["trained_tokens"]
+        ctl.flops_trained += out["train_flops"]
+        ctl.cost += out["cost"]
+        ctl.checkpoint = str(self.ckpt_dir / cid)
+        self.archive.put(ctl, "control")
+        return ctl
+
+    def pot(self) -> str:
+        return {"exploration": "exploration", "confirmation": "confirmation"}.get(self.ledger.phase(), "exploration")
+
+    # ----------------------------------------------------- candidate tiers
+    def t0(self, proposal: Proposal, branch: Optional[str], generation: int) -> Optional[Candidate]:
+        r = validate_proposal(proposal, self.archive, self.limits(), self.cfg.min_novelty)
+        if proposal.kind == "no_change":
+            self.log(f"architect chose NO_CHANGE for {proposal.parent}")
+            return None
+        cid = self.archive.next_id("cand")
+        parent = self.archive.get(proposal.parent)
+        spec = r.spec or parent.spec
+        c = Candidate(id=cid, parent_ids=[proposal.parent] + ([proposal.crossover_with] if proposal.crossover_with else []),
+                      branch=branch or cid, generation=generation, spec=spec,
+                      fingerprint=ArchitectureSpec.from_dict(spec).fingerprint(),
+                      modifications=proposal.ops or ([{"op": "new_graph"}] if proposal.kind == "new_graph" else
+                                                     [{"op": "crossover", "with": proposal.crossover_with,
+                                                       "take": proposal.take_from_b}] if proposal.kind == "crossover" else []),
+                      proposal=proposal.model_dump(), migration_label=r.migration_label,
+                      migration_notes=r.migration_notes, params=r.params, inference_flops_per_token=r.flops_per_token,
+                      status="proposed" if r.ok else "rejected_t0", status_reason=r.reason, tier="T0")
+        for p in ("A", "B", "C"):
+            c.points[p] = PointPair(status="not_reached", reason="rejected at T0" if not r.ok else None)
+        self.archive.put(c, "t0")
+        if not r.ok:
+            self.log(f"{cid} rejected at T0: {r.reason}")
+            return None
+        return c
+
+    def t1(self, c: Candidate) -> Candidate:
+        parent = self.archive.get(c.parent_ids[0])
+        offset = self.lineage_offset(parent.id)
+        job = {"job_id": f"{c.id}/T1", "kind": "heal", "parent_ckpt": parent.checkpoint, "proposal": c.proposal,
+               "seed": self.cfg.seed, "eval_before": True, "tokens": self.cfg.t1_tokens, "offset": offset,
+               "out_ckpt": str(self.ckpt_dir / c.id), "telemetry": True}
+        if c.proposal.get("kind") == "crossover":
+            job["other_ckpt"] = self.archive.get(c.parent_ids[1]).checkpoint
+        ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
+        c.status, c.tier = "training", "T1"
+        self.archive.put(c, "t1_start")
+        try:
+            out = self.run(self.pot(), job, self.est_cost(self.cfg.t1_tokens, 2, ratio))
+        except BudgetError:
+            raise
+        except Exception as e:
+            c.status, c.status_reason = "failed", f"T1 job failed: {e}"
+            self.archive.put(c, "t1_failed")
+            return c
+        ctl = self.control(parent.id, self.cfg.t1_tokens)
+        c.checkpoint = job["out_ckpt"]
+        c.migration_label = out.get("migration", {}).get("label", c.migration_label)
+        c.migration_notes = out.get("migration", {}).get("notes", c.migration_notes)
+        c.params, c.inference_flops_per_token = out["params"], out["inference_flops_per_token"]
+        c.tokens_trained, c.flops_trained, c.cost = out["trained_tokens"], out["train_flops"], out["cost"]
+        c.training_history.append({"tier": "T1", "loss_curve": out["loss_curve"], "tokens_per_s": out.get("tokens_per_s")})
+        c.evaluations["telemetry"] = out.get("telemetry", {})
+        b_eval = out["evals"].get(str(self.cfg.t1_tokens)) or list(out["evals"].values())[-1] if out["evals"] else None
+        c.points["A"] = PointPair(candidate=self.pm(out["point_A"], run_id=job["job_id"]),
+                                  control=self.pm(self.current_metrics(parent.id), run_id=f"{parent.id}/current"),
+                                  control_id=parent.id, status="measured")
+        if out.get("nonfinite") or b_eval is None:
+            c.status, c.status_reason = "failed", "training diverged (non-finite loss)"
+            c.points["B"] = PointPair(status="not_reached", reason="diverged in T1")
+            c.points["C"] = PointPair(status="not_reached", reason="diverged in T1")
+            self.archive.put(c, "t1_failed")
+            self.ex.delete_checkpoint(c.checkpoint)
+            return c
+        ctl_b = ctl.evaluations[f"tokens_{self.cfg.t1_tokens}"]
+        c.points["B"] = PointPair(candidate=self.pm(b_eval, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
+                                  control=self.pm(ctl_b, self.cfg.t1_tokens, run_id=ctl.id), control_id=ctl.id,
+                                  status="measured")
+        c.evaluations["current"] = b_eval
+        c.status = "trained"
+        self.archive.put(c, "t1_done")
+        self.log(f"{c.id} T1: gap A {c.points['A'].gap:+.4f}, gap B {c.points['B'].gap:+.4f}")
+        return c
+
+    def retention_ok(self, pp: PointPair) -> bool:
+        if not (pp.candidate and pp.control and pp.candidate.retention is not None and pp.control.retention is not None):
+            return True
+        return pp.candidate.retention - pp.control.retention <= self.cfg.retention_tolerance
+
+    def t2(self, c: Candidate) -> Candidate:
+        parent = self.archive.get(c.parent_ids[0])
+        upto = self.cfg.t1_tokens + self.cfg.t2_tokens
+        ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
+        job = {"job_id": f"{c.id}/T2", "kind": "extend", "parent_ckpt": c.checkpoint, "tokens": self.cfg.t2_tokens,
+               "offset": self.lineage_offset(parent.id) + c.tokens_trained, "out_ckpt": c.checkpoint,
+               "telemetry": True}
+        c.tier = "T2"
+        out = self.run(self.pot(), job, self.est_cost(self.cfg.t2_tokens, 1, ratio))
+        ctl = self.control(parent.id, upto)
+        c.tokens_trained += out["trained_tokens"]
+        c.flops_trained += out["train_flops"]
+        c.cost += out["cost"]
+        c.training_history.append({"tier": "T2", "loss_curve": out["loss_curve"]})
+        c.evaluations["telemetry"] = out.get("telemetry", c.evaluations.get("telemetry", {}))
+        e = list(out["evals"].values())[-1]
+        c.evaluations["current"] = e
+        c.evaluations["T2"] = e
+        c.points["C"] = PointPair(candidate=self.pm(e, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
+                                  control=self.pm(ctl.evaluations[f"tokens_{upto}"], upto, run_id=ctl.id),
+                                  control_id=ctl.id, status="measured")
+        self.archive.put(c, "t2_done")
+        self.log(f"{c.id} T2: gap C {c.points['C'].gap:+.4f}")
+        return c
+
+    def evaluate_candidate(self, c: Candidate, promote_best: bool) -> Candidate:
+        """T1 -> (T2) with promotion rules; sets status and applies storage rules (FIX 4)."""
+        thr = self.state["threshold"]
+        c = self.t1(c)
+        if c.status == "failed":
+            return c
+        gb = c.points["B"].gap
+        clear_win = gb < -thr and self.retention_ok(c.points["B"])
+        plausible = gb < thr and self.retention_ok(c.points["B"]) and promote_best
+        if clear_win or plausible:
+            c = self.t2(c)
+            gc = c.points["C"].gap
+            if gc < -thr and self.retention_ok(c.points["C"]):
+                c.status, c.status_reason = "promoted", f"beats control by {-gc:.4f} at C (threshold {thr:.4f})"
+            else:
+                c.status, c.status_reason = "rejected", f"gap at C {gc:+.4f} not beyond threshold {thr:.4f}"
+                self.ex.drop_optimizer_state(c.checkpoint)
+        else:
+            c.status = "rejected"
+            c.status_reason = (f"gap at B {gb:+.4f} (threshold {thr:.4f})" if self.retention_ok(c.points["B"])
+                               else "knowledge retention below tolerance at B")
+            c.points["C"] = PointPair(status="not_reached", reason="rejected at T1")
+            self.ex.delete_checkpoint(c.checkpoint)  # FIX 4: rejected after T1 -> delete
+            c.checkpoint = None
+        self.archive.put(c, "decision")
+        return c
+
+    # --------------------------------------------------------- stages 2-4
+    def trained_count(self) -> int:
+        return sum(1 for c in self.archive.all() if c.status in ("trained", "promoted", "rejected", "selected")
+                   and c.tier in ("T1", "T2", "T3"))
+
+    def can_afford_t1(self) -> bool:
+        need = self.est_cost(self.cfg.t1_tokens, 2) + self.est_cost(self.cfg.t1_tokens, 1)  # candidate + control
+        return self.ledger.available(self.pot()) >= need
+
+    def initial_experiments(self):
+        """Stage 2: hand-designed seed candidates establish the first branches."""
+        self.ledger.advance_phase("exploration")
+        results = []
+        for i, p in enumerate(self.cfg.initial_experiments):
+            if not self.can_afford_t1():
+                break
+            prop = Proposal.model_validate({"parent": "root", **p})
+            c = self.t0(prop, None, 1)
+            if c is None:
+                continue
+            results.append(self.evaluate_candidate(c, promote_best=True))
+        ranked = sorted([c for c in results if c.status != "failed"],
+                        key=lambda c: (c.points["C"].gap if c.points["C"].gap is not None else 1e9,
+                                       c.points["B"].gap if c.points["B"].gap is not None else 1e9))
+        for k, c in enumerate(ranked):
+            self.state["branches"][c.branch] = {"active": k < self.cfg.max_branches, "best": c.id, "stale": 0}
+        self._save_state()
+        return results
+
+    def lessons(self) -> list[str]:
+        out = []
+        for c in self.archive.all():
+            if c.status in ("promoted", "rejected", "failed", "rejected_t0") and c.modifications:
+                ops = ", ".join(m.get("op", "?") for m in c.modifications)
+                gap = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
+                out.append(f"{c.id} [{ops}] -> {c.status}"
+                           + (f" (gap {gap:+.4f})" if gap is not None else "") + f": {c.status_reason}")
+        return out[-20:]
+
+    def evolve(self):
+        """Stage 4: cycles over the active branches until budget/plateau/target."""
+        while self.state["cycle"] < self.cfg.max_cycles:
+            active = [b for b, s in self.state["branches"].items() if s["active"]]
+            if not active:
+                if not self.reopen_branch():
+                    self.log("no active branches left")
+                    break
+                continue
+            if self.trained_count() >= self.cfg.max_trained_candidates or not self.can_afford_t1():
+                self.log("exploration allocation exhausted or candidate target reached")
+                break
+            self.state["cycle"] += 1
+            for b in active:
+                if not self.can_afford_t1():
+                    break
+                pick = select_parent(self.archive, self.rng, active_branches=[b],
+                                     root_flops=self.state["root_flops_fwd"])
+                if pick is None:
+                    continue
+                parent = self.archive.get(pick.id)
+                if parent.checkpoint is None:
+                    continue
+                context = {"lessons": self.lessons(), "branches": active,
+                           "max_iterations": self.cfg.max_iterations, "max_param_growth": self.cfg.max_param_growth,
+                           "remaining": {"exploration_dollars": round(self.ledger.available("exploration"), 2),
+                                         "approx_T1_cost": round(self.est_cost(self.cfg.t1_tokens, 2), 3),
+                                         "trained_candidates_left": self.cfg.max_trained_candidates - self.trained_count()}}
+                try:
+                    proposals = self.architect.propose(parent, self.archive, parent.evaluations.get("telemetry", {}),
+                                                       context, self.cfg.proposals_per_cycle)
+                except BudgetError as e:
+                    self.log(f"architect budget exhausted: {e}")
+                    return
+                improved = False
+                for prop in proposals:
+                    if prop.parent != parent.id and prop.parent not in self.archive:
+                        prop.parent = parent.id
+                    c = self.t0(prop, b, parent.generation + 1)
+                    if c is None or not self.can_afford_t1():
+                        continue
+                    c = self.evaluate_candidate(c, promote_best=False)
+                    best = self.archive.get(self.state["branches"][b]["best"])
+                    if c.status == "promoted" and (best.points["C"].candidate is None or
+                                                   c.points["C"].candidate.val_loss < best.points["C"].candidate.val_loss):
+                        self.state["branches"][b]["best"] = c.id
+                        improved = True
+                st = self.state["branches"][b]
+                st["stale"] = 0 if improved else st["stale"] + 1
+                if st["stale"] >= self.cfg.patience:
+                    st["active"] = False
+                    self.log(f"branch {b} closed after {st['stale']} generations without improvement")
+                self._save_state()
+            if all(s["stale"] >= self.cfg.patience for s in self.state["branches"].values()):
+                self.log("improvements plateaued in every branch")
+                break
+
+    def reopen_branch(self) -> bool:
+        """Revisit the most promising closed branch (unsuccessful ideas stay in the archive)."""
+        closed = [(b, s) for b, s in self.state["branches"].items() if not s["active"]]
+        cands = [(b, self.archive.get(s["best"])) for b, s in closed if s.get("reopened", 0) < 1]
+        cands = [(b, c) for b, c in cands if c.checkpoint]
+        if not cands:
+            return False
+        b, c = min(cands, key=lambda bc: bc[1].points["C"].gap if bc[1].points["C"].gap is not None else 1e9)
+        s = self.state["branches"][b]
+        s.update(active=True, stale=0, reopened=s.get("reopened", 0) + 1)
+        self.log(f"reopened branch {b}")
+        return True
+
+    # ----------------------------------------------------- stages 5 / 6
+    def ranking(self) -> list[Candidate]:
+        pool = [c for c in self.archive.all() if c.status == "promoted" and c.points["C"].gap is not None]
+        return sorted(pool, key=lambda c: c.points["C"].gap)
+
+    def pareto_front(self) -> list[str]:
+        pool = [c for c in self.archive.all() if c.points["C"].candidate is not None or c.id == "root"]
+        def vec(c):
+            loss = c.points["C"].candidate.val_loss if c.points["C"].candidate else self.current_metrics(c.id).get("val_loss")
+            return (loss, c.params or 0, c.inference_flops_per_token or 0)
+        front = []
+        for a in pool:
+            va = vec(a)
+            if va[0] is None:
+                continue
+            dominated = any(all(x <= y for x, y in zip(vec(b), va)) and vec(b) != va
+                            for b in pool if b.id != a.id and vec(b)[0] is not None)
+            if not dominated:
+                front.append(a.id)
+        return front
+
+    def confirm(self) -> list[Candidate]:
+        """Stage 5: longer training (T3) + a second seed where affordable."""
+        self.ledger.advance_phase("confirmation")
+        top = self.ranking()[: self.cfg.confirm_top]
+        confirmed = []
+        upto = self.cfg.t1_tokens + self.cfg.t2_tokens + self.cfg.t3_tokens
+        for c in top:
+            parent = self.archive.get(c.parent_ids[0])
+            ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
+            try:
+                out = self.run("confirmation", {"job_id": f"{c.id}/T3", "kind": "extend", "parent_ckpt": c.checkpoint,
+                                                "tokens": self.cfg.t3_tokens, "out_ckpt": c.checkpoint,
+                                                "offset": self.lineage_offset(parent.id) + c.tokens_trained},
+                               self.est_cost(self.cfg.t3_tokens, 1, ratio))
+                ctl = self.control(parent.id, upto)
+            except BudgetError as e:
+                self.log(f"confirmation stopped: {e}")
+                break
+            c.tokens_trained += out["trained_tokens"]
+            c.flops_trained += out["train_flops"]
+            c.cost += out["cost"]
+            e = list(out["evals"].values())[-1]
+            c.evaluations["T3"] = e
+            c.evaluations["current"] = e
+            c.evaluations["T3_control"] = ctl.evaluations[f"tokens_{upto}"]
+            c.tier = "T3"
+            gap = e["val_loss"] - ctl.evaluations[f"tokens_{upto}"]["val_loss"]
+            c.evaluations["T3_gap"] = gap
+            self.archive.put(c, "t3_done")
+            self.log(f"{c.id} T3 confirmation gap {gap:+.4f}")
+            confirmed.append(c)
+        if self.cfg.confirm_second_seed and confirmed:
+            best = min(confirmed, key=lambda c: c.evaluations["T3_gap"])
+            prop = dict(best.proposal)
+            try:
+                rid = f"{best.id}_seed2"
+                parent = self.archive.get(best.parent_ids[0])
+                out = self.run("confirmation", {"job_id": f"{rid}/T1+T2", "kind": "heal", "parent_ckpt": parent.checkpoint,
+                                                "proposal": prop, "seed": self.cfg.seed + 1,
+                                                "tokens": self.cfg.t1_tokens + self.cfg.t2_tokens,
+                                                "offset": self.lineage_offset(parent.id) + 50_000_000},
+                               self.est_cost(self.cfg.t1_tokens + self.cfg.t2_tokens, 1))
+                ctl_gap = best.points["C"].gap
+                rep = list(out["evals"].values())[-1]["val_loss"] - best.points["C"].control.val_loss
+                best.evaluations["seed2"] = {"gap_C_seed1": ctl_gap, "gap_C_seed2_approx": rep,
+                                             "note": "seed 2 uses a different migration seed and data window; "
+                                                     "its control is approximated by seed 1's control"}
+                self.archive.put(best, "seed2")
+            except BudgetError as e:
+                self.log(f"second seed skipped: {e}")
+        return confirmed
+
+    def freeze(self) -> str:
+        """Stage 6: pick the winner, or keep the original architecture (negative result)."""
+        thr = self.state["threshold"]
+        confirmed = [c for c in self.archive.all() if c.tier == "T3" and c.evaluations.get("T3_gap") is not None]
+        if confirmed:
+            # confirmation ran: only candidates whose advantage persisted are eligible
+            cands = [c for c in confirmed if c.evaluations["T3_gap"] < -thr and self.retention_ok(c.points["C"])]
+        else:
+            # confirmation could not run (budget): fall back to promoted candidates at point C
+            cands = [c for c in self.ranking() if self.retention_ok(c.points["C"])]
+        if cands:
+            w = min(cands, key=lambda c: c.evaluations.get("T3_gap", c.points["C"].gap))
+            w.status, w.status_reason = "selected", "strongest supported architecture"
+            self.archive.put(w, "freeze")
+            winner = w.id
+        else:
+            winner = "root"
+            self.log("no modified architecture showed a convincing advantage; keeping the original architecture")
+        self.state["winner"] = winner
+        self.ledger.advance_phase("frozen")
+        self._save_state()
+        # FIX 4: free storage held by everything else
+        for c in self.archive.all():
+            if c.id not in (winner, "root") and c.checkpoint:
+                self.ex.drop_optimizer_state(c.checkpoint)
+        return winner
+
+    # ----------------------------------------------------- stages 7-9
+    def consolidate(self) -> dict:
+        winner = self.archive.get(self.state["winner"])
+        lin = lineage_totals(self.archive, winner.id)
+        root_fpt = self.state["root_flops_train"]
+        cpt_root = self.cm.rate_per_hour / 3600 / self.tokens_per_s
+        win_fpt = estimate(ArchitectureSpec.from_dict(winner.spec), self.cfg.flops_seq_len).flops_per_token_train
+        cpt_win = cpt_root * win_fpt / root_fpt
+        lineage_baseline_cost = lin["flops"] / root_fpt * cpt_root
+        plan = consolidation_token_budget(self.ledger.available("baseline"), lineage_baseline_cost, cpt_win,
+                                          self.ledger.available("consolidation") * 0.95, self.cfg.consolidation_margin)
+        tokens = plan["consolidation_tokens"]
+        if self.cfg.max_consolidation_tokens:
+            tokens = min(tokens, self.cfg.max_consolidation_tokens)
+        job = {"job_id": f"{winner.id}/consolidate", "kind": "consolidate", "parent_ckpt": winner.checkpoint,
+               "tokens": tokens, "offset": self.lineage_offset(winner.id), "out_ckpt": str(self.ckpt_dir / "final"),
+               "keep_optimizer": False}
+        if self.cfg.distill:
+            job["teacher_ckpt"] = self.archive.get("root").checkpoint
+            job["train"] = {"distill_alpha": 0.5}
+        out = self.run("consolidation", job, min(self.ledger.available("consolidation"),
+                                                 self.est_cost(tokens, 1, win_fpt / root_fpt * (1.4 if self.cfg.distill else 1))))
+        e = list(out["evals"].values())[-1]
+        self.state["consolidation"] = {"tokens": out["trained_tokens"], "flops": out["train_flops"], "cost": out["cost"],
+                                       "metrics": e, "plan": plan, "lineage": lin, "ckpt": job["out_ckpt"]}
+        self.ledger.advance_phase("consolidated")
+        self._save_state()
+        return self.state["consolidation"]
+
+    def baseline(self) -> dict:
+        """Stage 8: unchanged Qwen, same data, FLOPs matched to lineage + consolidation."""
+        winner = self.archive.get(self.state["winner"])
+        lin = lineage_totals(self.archive, winner.id)
+        cons = self.state["consolidation"]
+        target_flops = lin["flops"] + cons["flops"]
+        tokens = int(target_flops / self.state["root_flops_train"])
+        out = self.run("baseline", {"job_id": "baseline/flop_matched", "kind": "baseline",
+                                    "parent_ckpt": self.archive.get("root").checkpoint, "tokens": tokens,
+                                    "offset": 0, "out_ckpt": str(self.ckpt_dir / "baseline"),
+                                    "keep_optimizer": False},
+                       min(self.ledger.available("baseline"), self.est_cost(tokens, 1)))
+        e = list(out["evals"].values())[-1]
+        self.state["baseline"] = {"tokens": out["trained_tokens"], "flops": out["train_flops"], "cost": out["cost"],
+                                  "metrics": e, "target_flops": target_flops, "ckpt": str(self.ckpt_dir / "baseline"),
+                                  "stopped_early": out.get("stopped_early", False)}
+        # the winner's point C becomes: after consolidation vs the matched baseline
+        if winner.id != "root":
+            winner.evaluations["C_T2"] = winner.points["C"].model_dump()
+            winner.points["C"] = PointPair(
+                candidate=self.pm(cons["metrics"], winner.tokens_trained + cons["tokens"],
+                                  lin["flops"] + cons["flops"], cons["cost"], f"{winner.id}/consolidate"),
+                control=self.pm(e, out["trained_tokens"], out["train_flops"], out["cost"], "baseline/flop_matched"),
+                control_id="baseline", status="measured", reason="after final consolidation vs FLOP-matched baseline")
+            self.archive.put(winner, "consolidated")
+        self._save_state()
+        return self.state["baseline"]
+
+    def final_evaluation(self, benchmarks: bool = False) -> dict:
+        """Stage 9: independent test split (never used for selection)."""
+        self.ledger.advance_phase("final") if self.ledger.phase() == "consolidated" else None
+        models = {"original_qwen": self.archive.get("root").checkpoint,
+                  "fixed_architecture_baseline": self.state["baseline"]["ckpt"],
+                  "evolved_consolidated": self.state["consolidation"]["ckpt"]}
+        res = {}
+        for name, ck in models.items():
+            out = self.run("final_eval", {"job_id": f"final/{name}", "kind": "evaluate", "ckpt": ck, "test": True,
+                                          "benchmarks": benchmarks}, self.est_cost(0, 2))
+            res[name] = {"test_loss": out["test"]["loss"], "test_stderr": out["test"]["stderr"],
+                         "selection_metrics": out["metrics"], "benchmarks": out.get("benchmarks", {})}
+        winner = self.archive.get(self.state["winner"])
+        res["_meta"] = {"winner": winner.id, "winner_params": winner.params,
+                        "winner_inference_flops_per_token": winner.inference_flops_per_token,
+                        "root_inference_flops_per_token": self.state["root_flops_fwd"],
+                        "winner_lineage": lineage_totals(self.archive, winner.id),
+                        "search_overhead_not_on_lineage": search_overhead(self.archive, winner.id),
+                        "pareto_front": self.pareto_front(), "source": self.source}
+        self.state["final"] = res
+        self._save_state()
+        return res

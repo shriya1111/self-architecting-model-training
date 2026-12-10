@@ -1,0 +1,12 @@
+torch>=2.4
+transformers>=4.51
+safetensors
+huggingface_hub
+datasets
+pydantic>=2
+pyyaml
+numpy
+requests
+networkx
+pytest
+modal

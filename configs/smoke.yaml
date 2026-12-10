@@ -1,0 +1,45 @@
+# CPU smoke test: tiny random Qwen-shaped model + synthetic Markov data.
+# Every number this produces is a pipeline check, NOT an experimental result.
+workdir: runs/smoke
+root: {source: tiny, vocab_size: 256, hidden_dim: 64, intermediate_dim: 128, num_layers: 4,
+       num_heads: 4, num_kv_heads: 2, head_dim: 16}
+total_budget: 150.0
+compute: {executor: local, gpu: cpu, gpu_per_hour: 2.0, cpu_core_per_hour: 0.0, mem_gb_per_hour: 0.0,
+          initial_tokens_per_s: 20000}
+runner:
+  data_dir: runs/smoke/data
+  device: cpu
+  train: {batch_size: 8, seq_len: 64, lr: 3.0e-3, warmup_tokens: 2048, log_every: 5}
+  eval: {select_tokens: 8192, retention_tokens: 4096, test_tokens: 8192, eval_batch: 8, seq_len: 64}
+architect: {kind: scripted}
+search:
+  t1_tokens: 16384
+  t2_tokens: 16384
+  t3_tokens: 16384
+  max_branches: 2
+  proposals_per_cycle: 2
+  max_cycles: 2
+  patience: 2
+  max_trained_candidates: 9
+  noise_multiplier: 2.0
+  min_threshold: 0.0005
+  retention_tolerance: 0.5
+  max_param_growth: 0.5
+  max_iterations: 4
+  dim_multiple: 16
+  confirm_top: 2
+  mock_results: true
+  max_consolidation_tokens: 49152
+  initial_experiments:
+    - kind: modify
+      expected_benefit: wider middle MLPs
+      ops: [{op: redistribute_mlp, widths: {block_0: 96, block_3: 96, block_1: 160, block_2: 160}}]
+    - kind: modify
+      expected_benefit: extra block
+      ops: [{op: insert_block, after: block_1, id: block_1b, type: transformer}]
+    - kind: modify
+      expected_benefit: shared-weight loop
+      ops: [{op: add_loop, blocks: [block_1, block_2], iterations: 2, share_weights: true, reinject_input: true}]
+    - kind: modify
+      expected_benefit: wider residual stream mid-network
+      ops: [{op: set_hidden_dim, nodes: [block_1, block_2], dim: 96}]

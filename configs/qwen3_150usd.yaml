@@ -1,0 +1,73 @@
+# Production configuration for the $150 project (Qwen3-0.6B-Base).
+# Token horizons below are STARTING POINTS: `calibrate` measures throughput and
+# all budgets are re-derived from measured cost before any exploration.
+workdir: runs/qwen3_150usd
+root: {source: qwen, repo: Qwen/Qwen3-0.6B-Base}
+total_budget: 150.0
+
+compute:
+  executor: modal            # modal | local
+  gpu: L40S                  # FIX 5: compare against H100 during calibration
+  # Hourly rates: PLACEHOLDERS - check the provider's current pricing page and
+  # update before calibration. The ledger bills wall-clock time x these rates.
+  gpu_per_hour: 1.95
+  cpu_core_per_hour: 0.047
+  mem_gb_per_hour: 0.008
+  cpu_cores: 4
+  mem_gb: 32
+  initial_tokens_per_s: 15000   # replaced by the calibration measurement
+
+runner:
+  data_dir: /vol/data
+  device: cuda
+  amp: bf16
+  storage_dtype: bf16
+  train: {batch_size: 16, seq_len: 1024, lr: 5.0e-5, warmup_tokens: 200000, grad_checkpointing: true}
+  eval: {select_tokens: 262144, retention_tokens: 131072, test_tokens: 1048576, eval_batch: 16, seq_len: 1024}
+  domains: [general, math, code, science]
+  bench_dir: /vol/data/bench
+  tokenizer: Qwen/Qwen3-0.6B-Base
+  bench_limits: {arc_easy: 500, hellaswag: 500, piqa: 500, mmlu: 570, gsm8k: 250}
+
+architect:
+  kind: external
+  model: deepseek/deepseek-v3.2
+  max_cost_per_call: 0.05
+
+search:
+  ckpt_root: /vol/checkpoints
+  t1_tokens: 1000000
+  t2_tokens: 5000000
+  t3_tokens: 15000000
+  max_branches: 3
+  proposals_per_cycle: 2
+  max_cycles: 12
+  patience: 2
+  max_trained_candidates: 10
+  noise_multiplier: 2.0
+  retention_tolerance: 0.02
+  max_param_growth: 0.25
+  max_iterations: 4
+  dim_multiple: 64
+  confirm_top: 2
+  distill: false
+  initial_experiments:
+    - kind: modify            # non-uniform MLP widths at ~fixed parameter count
+      expected_benefit: move MLP capacity from the first/last layers to the middle
+      ops:
+        - op: redistribute_mlp
+          widths: {block_0: 2560, block_1: 2560, block_2: 2560, block_3: 2560,
+                   block_24: 2560, block_25: 2560, block_26: 2560, block_27: 2560,
+                   block_10: 3584, block_11: 3584, block_12: 3584, block_13: 3584,
+                   block_14: 3584, block_15: 3584, block_16: 3584, block_17: 3584}
+    - kind: modify            # additional transformer block (identity-initialised)
+      expected_benefit: extra depth in the middle of the network
+      ops: [{op: insert_block, after: block_13, id: block_13b, type: transformer}]
+    - kind: modify            # recurrent middle region with shared weights
+      expected_benefit: more effective depth with no extra parameters
+      ops: [{op: add_loop, blocks: [block_12, block_13, block_14, block_15], iterations: 2,
+             share_weights: true, reinject_input: true}]
+    - kind: modify            # independently selected hidden dimensions
+      expected_benefit: wider residual stream in the middle layers
+      ops: [{op: set_hidden_dim, nodes: [block_10, block_11, block_12, block_13, block_14,
+                                         block_15, block_16, block_17], dim: 1280}]

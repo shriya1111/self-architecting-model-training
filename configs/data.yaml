@@ -1,0 +1,36 @@
+# Training mixture (doc section 11). Sources are streamed from the Hugging Face Hub.
+tokenizer: Qwen/Qwen3-0.6B-Base
+seed: 0
+train_tokens: 700000000        # covers exploration + confirmation + consolidation + the matched baseline
+heldout_tokens: {select: 8000000, test: 8000000, domain: 1000000, retention: 2000000}
+sources:
+  general:
+    repo: HuggingFaceFW/fineweb-edu
+    config: sample-10BT
+    field: text
+    share: 0.60
+    retention: true
+  math:
+    repo: HuggingFaceTB/finemath
+    config: finemath-4plus
+    field: text
+    share: 0.20
+  code:
+    # TO DECIDE: the-stack-smol is gated (needs a Hugging Face token with its terms
+    # accepted). Keep only permissively licensed files.
+    repo: bigcode/the-stack-smol
+    field: content
+    share: 0.15
+    licenses: [mit, apache-2.0, bsd-3-clause, bsd-2-clause, isc]
+    license_field: license
+  science:
+    # arXiv full texts; verify streaming speed when preparing data
+    repo: ccdv/arxiv-summarization
+    field: article
+    share: 0.05
+benchmarks:
+  arc_easy: {n: 500}
+  hellaswag: {n: 500}
+  piqa: {n: 500}
+  mmlu: {n: 570}
+  gsm8k: {n: 250}
