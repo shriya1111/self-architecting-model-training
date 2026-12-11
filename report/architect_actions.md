@@ -1,6 +1,6 @@
 # What the architect did
 
-Generated 2026-12-10 17:06 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-11 00:17 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
 Spent $3.50 of $150.
 
@@ -12,24 +12,53 @@ Spent $3.50 of $150.
 
 ![Gap to the control, per candidate](charts/gaps.svg)
 
+## Number of blocks (layers) per candidate
+
+![Number of blocks (layers) per candidate](charts/blocks.svg)
+
+## Total MLP neurons per candidate
+
+![Total MLP neurons per candidate](charts/neurons.svg)
+
+## Parameters per candidate
+
+![Parameters per candidate](charts/params.svg)
+
+## The original architecture (bar height = MLP neurons per block)
+
+![The original architecture (bar height = MLP neurons per block)](charts/arch_root.svg)
+
 ## Budget by pot
 
 ![Budget by pot](charts/budget.svg)
 
+## Winners and exploratory parents
+
+- **Validated winners:** none yet
+- **Winner candidates (not yet validated):** none yet
+- **Exploratory parents (unconventional, still viable):** none yet
+- **Pareto frontier** (gap, FLOPs, novelty): not computed yet
+
 ## Candidates
 
-| Candidate | Changes | FLOPs vs parent | Gap B | Gap C | Status |
-|---|---|---|---|---|---|
-| cand_000 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | 100.0% | +0.0931 | — | rejected |
-| cand_001 | insert a new transformer block block_13b after block_13 (starts as identity) | 102.7% | +0.0002 | +0.0001 | rejected |
-| cand_002 | run block_12 -> block_13 -> block_14 -> block_15 2 times (shared weights, re-injecting the loop input) | 110.9% | +0.0376 | — | rejected |
-| cand_003 | change the residual width of block_10, block_11, block_12, block_13, block_14, block_15, block_16, block_17 to 1280 | 105.2% | +0.0002 | +0.0003 | rejected |
-| cand_004 | remove block block_13b; add a parallel mlp-only branch block_13a from block_13 into block_14, MLP 1536 (starts with zero weight) | 100.0% | — | — | rejected_t0 |
-| cand_005 | set the MLP of block_13 to 3072 neurons; set the MLP of block_14 to 3072 neurons | 100.0% | — | — | rejected_t0 |
-| cand_006 | add a parallel mlp-only branch block_17a from block_17 into block_18, MLP 1536 (starts with zero weight); add a parallel mlp-only branch block_18a from block_18 into block_19, MLP 1536 (starts with zero weight) | 100.0% | — | — | rejected_t0 |
-| cand_007 | change the residual width of block_17, block_18, block_19 to 1280 | 100.0% | — | — | rejected_t0 |
-| cand_008 | remove block block_15; add a parallel mlp-only branch block_15a from block_14 into block_15, MLP 1536 (starts with zero weight) | 100.0% | — | — | rejected_t0 |
-| cand_009 | set the MLP of block_12 to 2560 neurons; set the MLP of block_13 to 2560 neurons | 99.1% | — | — | training |
+Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchanged model trained on the lineage's whole compute. Targets: ≥5% lower loss at matched compute, or ≥20% less inference compute at comparable quality (research targets, not acceptance thresholds).
+
+| Candidate | Changes | Mechanisms (active) | Novelty | Depth | FLOPs vs parent | Gap B | Gap C | Cumulative vs original | Cumulative vs baseline (matched compute) | Targets met | Role |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| cand_000 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | — | — | — | 100.0% | +0.0931 | — | — | — | — | — |
+| cand_001 | insert a new transformer block block_13b after block_13 (starts as identity) | — | — | — | 102.7% | +0.0002 | +0.0001 | — | — | — | — |
+| cand_002 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | — | — | — | 110.9% | +0.0376 | — | — | — | — | — |
+| cand_003 | change the residual width of block_10, block_11, block_12, block_13, block_14, block_15, block_16, block_17 to 1280 | — | — | — | 105.2% | +0.0002 | +0.0003 | — | — | — | — |
+| cand_004 | remove block block_13b; add a parallel mlp-only branch block_13a from block_13 into block_14, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
+| cand_005 | set the MLP of block_13 to 3072 neurons; set the MLP of block_14 to 3072 neurons | — | — | — | 100.0% | — | — | — | — | — | — |
+| cand_006 | add a parallel mlp-only branch block_17a from block_17 into block_18, MLP 1536 (starts with zero weight); add a parallel mlp-only branch block_18a from block_18 into block_19, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
+| cand_007 | change the residual width of block_17, block_18, block_19 to 1280 | — | — | — | 100.0% | — | — | — | — | — | — |
+| cand_008 | remove block block_15; add a parallel mlp-only branch block_15a from block_14 into block_15, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
+| cand_009 | set the MLP of block_12 to 2560 neurons; set the MLP of block_13 to 2560 neurons | — | — | — | 99.1% | — | — | — | — | — | — |
+| cand_010 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_2 -> 2560, block_3 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
+| cand_011 | insert a new transformer block block_13b after block_13 (starts as identity) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
+| cand_012 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
+| cand_013 | change the residual width of block_10, block_11, block_12, block_13, block_14, block_15, block_16, block_17 to 1280 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 
 ## Architect calls
 
@@ -105,6 +134,8 @@ type
 
 #### cand_000
 
+![architecture of cand_000](charts/arch_cand_000.svg)
+
 **Changes the architect made:**
 
 - set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560
@@ -147,6 +178,8 @@ type
 
 #### cand_001
 
+![architecture of cand_001](charts/arch_cand_001.svg)
+
 **Changes the architect made:**
 
 - insert a new transformer block block_13b after block_13 (starts as identity)
@@ -175,9 +208,11 @@ type
 
 #### cand_002
 
+![architecture of cand_002](charts/arch_cand_002.svg)
+
 **Changes the architect made:**
 
-- run block_12 -> block_13 -> block_14 -> block_15 2 times (shared weights, re-injecting the loop input)
+- run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input)
 
 **Exact structural difference from the parent:**
 
@@ -201,6 +236,8 @@ type
 | C: after extended training | not reached | | | | |
 
 #### cand_003
+
+![architecture of cand_003](charts/arch_cand_003.svg)
 
 **Changes the architect made:**
 
@@ -235,6 +272,8 @@ type
 | C: after extended training | 2.3755 | 2.3752 | +0.0003 | +0.0005 | -0.0234 |
 
 #### cand_009
+
+![architecture of cand_009](charts/arch_cand_009.svg)
 
 **Changes the architect made:**
 
