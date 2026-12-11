@@ -61,6 +61,7 @@ class SearchConfig:
     exploratory_patience: int = 4          # exploratory branches get more room...
     exploratory_tolerance: float = 0.05    # ...as long as they stay within this gap of their control
     min_exploratory_novelty: float = 0.10  # an exploratory parent must differ from the original this much
+    min_exploratory_gain: float = 0.02     # ...and add this much active novelty over its own parent
     stall_cycles: int = 4                  # stop after this many cycles with no new winner or exploratory parent
     capability_limits: dict = field(default_factory=lambda: {"arc_easy": 200, "hellaswag": 200})
     target_loss_reduction: float = 0.05    # research target: >= 5% lower loss at matched compute
@@ -754,8 +755,21 @@ class Search:
                                   "accumulated_changes": len(c.modifications) +
                                   sum(len(a.modifications) for a in chain)}
 
+    def parent_novelty(self, c: Candidate) -> float:
+        """Novelty of the parent (computed and stored if missing); the root's is 0."""
+        if not c.parent_ids or c.parent_ids[0] == "root":
+            return 0.0
+        p = self.archive.get(c.parent_ids[0])
+        if "novelty" not in p.evaluations:
+            self.record_novelty(p)
+            self.archive.put(p, "novelty")
+        return p.evaluations["novelty"]["novelty_vs_root"]
+
     def role_of(self, c: Candidate) -> str:
-        """validated_winner > winner_candidate > exploratory_parent > rejected."""
+        """validated_winner > winner_candidate > exploratory_parent > rejected.
+
+        An exploratory parent must add ACTIVE novelty of its own: a child whose new
+        structure went unused only inherits its parent's novelty and earns nothing."""
         if c.status in ("promoted", "selected"):
             return "validated_winner" if c.evaluations.get("validated") else "winner_candidate"
         d = c.evaluations.get("diagnosis") or {}
@@ -763,6 +777,7 @@ class Search:
         g = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
         if (c.checkpoint and g is not None and g <= self.cfg.exploratory_tolerance
                 and nov >= self.cfg.min_exploratory_novelty
+                and nov - self.parent_novelty(c) >= self.cfg.min_exploratory_gain
                 and d.get("category") in ("healing_incomplete", "transplant_damage", "no_effect",
                                           "improved_not_confirmed")):
             return "exploratory_parent"   # unconventional, still recovering or level: worth building on

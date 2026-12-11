@@ -56,6 +56,18 @@ def _active_view(spec: ArchitectureSpec, activity: Optional[dict]) -> tuple[set,
                if k.startswith("merge:") and v < ACTIVE}
     dead_loop = {k.split(":")[1] for k, v in activity.items() if k.startswith("loop:") and v < ACTIVE / 5}
     dead_blk = {k.split(":")[1] for k, v in activity.items() if k.startswith("block:") and v < ACTIVE / 5}
+    # a block whose output reaches the stream only through dead inputs (or dead blocks) is
+    # computationally inactive, however large its own contribution measured in isolation
+    changed = True
+    while changed:
+        changed = False
+        for n in spec.nodes:
+            if n.id in dead_blk or n.id == spec.output.source:
+                continue
+            outs = [(c.to, n.id) for c in spec.connections if n.id in c.from_]
+            if outs and all(e in dead_in or e[0] in dead_blk for e in outs):
+                dead_blk.add(n.id)
+                changed = True
     return dead_in, dead_loop, dead_blk
 
 
@@ -93,7 +105,7 @@ def feature_distance(fa: dict, fb: dict) -> float:
 def wl_labels(spec: ArchitectureSpec, activity: Optional[dict] = None, rounds: int = 3) -> Counter:
     """Multiset of Weisfeiler-Lehman labels over all rounds (ids never enter the labels)."""
     dead_in, dead_loop, dead_blk = _active_view(spec, activity)
-    order = topo_order(spec)
+    order = [n for n in topo_order(spec) if n not in dead_blk]   # inactive blocks leave the graph
     loop_of = {}
     for r in spec.recurrence:
         if r.blocks[0] in dead_loop:
@@ -111,14 +123,14 @@ def wl_labels(spec: ArchitectureSpec, activity: Optional[dict] = None, rounds: i
     ins = {nid: [] for nid in order}
     for c in spec.connections:
         for i, s in enumerate(c.from_):
-            if (c.to, s) in dead_in:
+            if (c.to, s) in dead_in or s in dead_blk or c.to in dead_blk:
                 continue
             ins[c.to].append((s, "main" if i == 0 else c.merge))
     for r in spec.recurrence:   # loop back-edge
-        if r.blocks[0] not in dead_loop:
+        if r.blocks[0] not in dead_loop and r.blocks[0] in ins and r.blocks[-1] in ins:
             ins[r.blocks[0]].append((r.blocks[-1], "back"))
     for n in spec.nodes:        # sharing edge
-        if n.share_with:
+        if n.share_with and n.id in ins and n.share_with in ins:
             ins[n.id].append((n.share_with, "share"))
     hist = Counter(lab[n] for n in order)
     cur = dict(lab)

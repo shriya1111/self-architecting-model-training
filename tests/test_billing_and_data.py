@@ -622,3 +622,19 @@ def test_compact_new_spec_inherits_from_parent():
     assert s.node("m1").type == "mlp" and s.node("m1").intermediate_dim == 96
     assert s.node("block_3").hidden_dim == p.node("block_3").hidden_dim
     assert s.output.source == "block_3" and [c.from_ for c in s.connections][1] == ["block_0"]
+
+
+def test_branch_behind_dead_merge_counts_as_inactive():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_model
+    from evolution.mutation import apply_ops
+    from evolution.novelty import score
+    m = tiny_model()
+    r = apply_ops(m.spec, m.state_dict(), [{"op": "add_parallel_branch", "src": "block_1", "dst": "block_2",
+                                            "id": "br", "type": "mlp"}])
+    dead = {"merge:block_2:br": 0.0, "block:br": 0.3}
+    live = {"merge:block_2:br": 0.4, "block:br": 0.3}
+    n_dead = score(r.spec, m.spec, [], dead)["novelty_vs_root"]
+    n_live = score(r.spec, m.spec, [], live)["novelty_vs_root"]
+    assert n_dead < 1e-9 < n_live
