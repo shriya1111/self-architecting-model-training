@@ -159,7 +159,8 @@ class Search:
         # code deployed before a config change ("unexpected keyword argument")
         return (rec.get("status") == "failed" and not rec.get("retried")
                 and ("hit its timeout" in err or "runtime allowance" in err
-                     or "unexpected keyword argument" in err))
+                     or "unexpected keyword argument" in err
+                     or "ConnectionError" in err or "nodename nor servname" in err))
 
     def est_cost(self, tokens: float, n_evals: int = 1, flops_ratio: float = 1.0) -> float:
         # a reservation is only a ceiling (billing uses measured time), so it is generous:
@@ -234,6 +235,21 @@ class Search:
                 wait = max(1.0, min(wait, left))
             try:
                 out = self.ex.poll(rec["call_id"], wait)
+            except (ConnectionError, OSError, TimeoutError) as e:
+                rec["conn_errors"] = rec.get("conn_errors", 0) + 1
+                if not isinstance(e, (FileNotFoundError, PermissionError)) and rec["conn_errors"] <= 5:
+                    # this machine lost its connection (sleep, Wi-Fi): the job itself is unaffected.
+                    # (a job that itself raises a connection error fails after 5 such pauses)
+                    self._save_state()
+                    self.log(f"lost connection while waiting for {jid} ({type(e).__name__}); pausing")
+                    raise StagePaused(jid) from e
+                elapsed = min(time.time() - rec["started"], (rec["max_runtime_s"] or 0) + 300)
+                cost = cm.cost(elapsed + idle)
+                self.ledger.settle(rec["reservation"], sum(cost.values()), cost, failed=True)
+                rec.update(status="failed", error=f"{type(e).__name__}: {e}", cost=sum(cost.values()),
+                           retried=True)
+                self._save_state()
+                raise JobError(f"job {jid} failed: {e}") from e
             except Exception as e:
                 elapsed = min(time.time() - rec["started"], (rec["max_runtime_s"] or 0) + 300)
                 cost = cm.cost(elapsed + idle)
