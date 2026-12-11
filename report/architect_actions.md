@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-11 01:22 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-11 09:24 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $6.12 of $150.
+Spent $6.61 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -41,7 +41,7 @@ Spent $6.12 of $150.
 - **Validated winners:** none yet
 - **Winner candidates (not yet validated):** none yet
 - **Exploratory parents (unconventional, still viable):** none yet
-- **Pareto frontier** (gap, FLOPs, novelty): not computed yet
+- **Pareto frontier** (gap, FLOPs, novelty): cand_000, cand_001, cand_002, cand_014
 
 ## Candidates
 
@@ -49,16 +49,16 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 
 | Candidate | Changes | Mechanisms (active) | Novelty | Depth | FLOPs vs parent | Gap B | Gap C | Cumulative vs original | Cumulative vs baseline (matched compute) | Targets met | Role |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| cand_000 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | — | — | — | 100.0% | +0.0931 | — | — | — | — | — |
+| cand_000 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | — | 0.41 | 1 | 100.0% | +0.0931 | — | — | — | — | — |
 | cand_001 | insert a new transformer block block_13b after block_13 (starts as identity) | — | — | — | 102.7% | +0.0002 | +0.0001 | — | — | — | — |
-| cand_002 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | — | — | — | 110.9% | +0.0376 | — | — | — | — | — |
+| cand_002 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | recurrence | 0.24 | 1 | 110.9% | +0.0376 | — | — | — | — | — |
 | cand_003 | change the residual width of block_10, block_11, block_12, block_13, block_14, block_15, block_16, block_17 to 1280 | — | — | — | 105.2% | +0.0002 | +0.0003 | — | — | — | — |
 | cand_004 | remove block block_13b; add a parallel mlp-only branch block_13a from block_13 into block_14, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_005 | set the MLP of block_13 to 3072 neurons; set the MLP of block_14 to 3072 neurons | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_006 | add a parallel mlp-only branch block_17a from block_17 into block_18, MLP 1536 (starts with zero weight); add a parallel mlp-only branch block_18a from block_18 into block_19, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_007 | change the residual width of block_17, block_18, block_19 to 1280 | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_008 | remove block block_15; add a parallel mlp-only branch block_15a from block_14 into block_15, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
-| cand_009 | set the MLP of block_12 to 2560 neurons; set the MLP of block_13 to 2560 neurons | — | — | — | 99.1% | — | — | — | — | — | — |
+| cand_009 | set the MLP of block_12 to 2560 neurons; set the MLP of block_13 to 2560 neurons | — | — | — | 99.1% | +0.0102 | — | +0.0259 | +1.73% | — | rejected |
 | cand_010 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 | cand_011 | insert a new transformer block block_13b after block_13 (starts as identity) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 | cand_012 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
@@ -134,7 +134,9 @@ type
 - *Risks:* Increased width may lead to higher computational costs and overfitting if not properly regularized. The change might also cause instability in the looped blocks.
 - *Estimated compute:* +2.8% params, +4.1% inference FLOPs
 - *Predicted gap at B:* +0.0420
-- **Outcome:** cand_009: training — 
+- **Outcome:** cand_009: rejected; latest gap +0.0102 at B — architecture_worse (architecture): started level (+0.0136) but fell behind (+0.0102)
+
+### Call 4 — parent cand_000 ($0.147, 197 s)
 
 ## Candidate details
 
@@ -175,6 +177,8 @@ type
 | Training tokens | 1,015,808 |
 | Throughput | 27,963 tokens/s |
 | Cost | $0.129 |
+| Novelty | 0.413 vs original (mechanisms 0.0175, topology 0.8085; structural, before training) |
+| Lineage depth | 1 generations, 1 accumulated changes |
 
 | Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
 |---|---|---|---|---|---|
@@ -234,6 +238,8 @@ type
 | Training tokens | 1,015,808 |
 | Throughput | 25,000 tokens/s |
 | Cost | $0.162 |
+| Novelty | 0.237 vs original (mechanisms 0.1458, topology 0.3284; structural, before training) |
+| Lineage depth | 1 generations, 1 accumulated changes |
 
 | Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
 |---|---|---|---|---|---|
@@ -294,18 +300,20 @@ type
 | | |
 |---|---|
 | Parent | cand_002 |
-| Status | training —  |
+| Status | rejected — gap at B +0.0102 (threshold 0.0038) |
 | Weight migration | approximate |
-| Parameters | 592,904,193 |
-| Inference FLOPs/token | 1.439 G |
-| Training tokens | 0 |
-| Throughput | 0 tokens/s |
-| Cost | $0.000 |
+| Parameters | 592,904,193 (-0.5% vs original) |
+| Inference FLOPs/token | 1.439 G (-0.9% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 25,573 tokens/s |
+| Cost | $0.342 |
+| Why | architecture_worse (architecture): started level (+0.0136) but fell behind (+0.0102) |
+| Cumulative | vs original +0.0259; vs unchanged model on the lineage's compute +0.0412 (+1.73%); inference FLOPs +9.9% vs original |
 
 | Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
 |---|---|---|---|---|---|
-| A: right after the change | not reached | | | | |
-| B: after short healing | not reached | | | | |
+| A: right after the change | 2.4376 | 2.4240 | +0.0136 | — | — |
+| B: after short healing | 2.4248 | 2.4146 | +0.0102 | +0.0101 | +0.0259 |
 | C: after extended training | not reached | | | | |
 
 #### cand_014
