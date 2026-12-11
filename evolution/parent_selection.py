@@ -33,6 +33,7 @@ class SelectionWeights:
     retention: float = 0.5
     diversity: float = 0.3
     trajectory: float = 0.3
+    novelty: float = 0.3
     temperature: float = 1.0
 
 
@@ -83,12 +84,16 @@ def score_parents(archive: Archive, active_branches: Optional[list[str]] = None,
     div = _z({c.id: (mean(structural_distance(specs[c.id], specs[o.id]) for o in pool if o.id != c.id)
                      if len(pool) > 1 else None) for c in pool})
     traj = _z({c.id: _trajectory(c) for c in pool})
+    nov = _z({c.id: (c.evaluations.get("novelty") or {}).get("novelty_vs_root") for c in pool})
     out = []
     for c in pool:
         parts = {"performance": perf[c.id], "efficiency": eff[c.id], "retention": ret[c.id],
-                 "diversity": div[c.id], "trajectory": traj[c.id]}
+                 "diversity": div[c.id], "trajectory": traj[c.id], "novelty": nov[c.id]}
         s = sum(getattr(w, k) * v for k, v in parts.items())
-        weight = math.exp(s / w.temperature) / (1 + len(archive.children(c.id))) * STATUS_FACTOR[c.status]
+        factor = STATUS_FACTOR[c.status]
+        if c.evaluations.get("role") == "exploratory_parent":
+            factor = 1.0   # unconventional and still viable: a full-weight parent, not a discarded one
+        weight = math.exp(s / w.temperature) / (1 + len(archive.children(c.id))) * factor
         out.append(ScoredParent(c.id, s, weight, parts))
     total = sum(p.prob for p in out)
     for p in out:

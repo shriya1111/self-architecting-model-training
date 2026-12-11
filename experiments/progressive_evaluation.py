@@ -34,9 +34,9 @@ class SearchConfig:
     t3_tokens: int = 10_000_000
     max_branches: int = 3
     proposals_per_cycle: int = 2
-    max_cycles: int = 20
+    max_cycles: Optional[int] = None       # None: budget and search progress decide
     patience: int = 2                      # generations without improvement before a branch closes
-    max_trained_candidates: int = 10       # soft target; measured cost decides (FIX 3)
+    max_trained_candidates: Optional[int] = None  # None: budget and search progress decide
     min_novelty: float = 0.01
     noise_multiplier: float = 2.0          # accept gaps beyond k x calibrated noise
     min_threshold: float = 0.002
@@ -55,6 +55,14 @@ class SearchConfig:
     replicate_seeds: int = 2               # extra seeds/data windows for every promoted candidate
     efficiency_margin: float = 0.02        # >= 2% fewer inference FLOPs than the parent = efficiency candidate
     healing_check: bool = True             # extend badly-transplanted but fast-recovering candidates to C
+    performance_branches: int = 2          # branches selected and judged on loss vs control
+    exploratory_branches: int = 2          # branches selected on novelty, allowed to lag while recovering
+    performance_patience: int = 2          # close a performance branch after 2 unsuccessful generations
+    exploratory_patience: int = 4          # exploratory branches get more room...
+    exploratory_tolerance: float = 0.05    # ...as long as they stay within this gap of their control
+    min_exploratory_novelty: float = 0.10  # an exploratory parent must differ from the original this much
+    stall_cycles: int = 4                  # stop after this many cycles with no new winner or exploratory parent
+    capability_limits: dict = field(default_factory=lambda: {"arc_easy": 200, "hellaswag": 200})
     bench: bool = True                     # measure inference throughput and peak memory on the GPU
     replicate_window: int = 100_000_000    # token distance between replicate data windows
     storage_free_gib: float = 1024.0       # Modal includes 1 TiB of volume storage per month
@@ -482,6 +490,7 @@ class Search:
                       status="proposed" if r.ok else "rejected_t0", status_reason=r.reason, tier="T0")
         for p in ("A", "B", "C"):
             c.points[p] = PointPair(status="not_reached", reason="rejected at T0" if not r.ok else None)
+        self.record_novelty(c)
         self.archive.put(c, "t0")
         if not r.ok:
             c.evaluations["diagnosis"] = diagnose(c, self.state.get("threshold") or 0.0)
@@ -555,7 +564,8 @@ class Search:
         ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
         job = {"job_id": f"{c.id}/T2", "kind": "extend", "parent_ckpt": c.checkpoint, "tokens": self.cfg.t2_tokens,
                "offset": self.lineage_offset(parent.id) + c.tokens_trained, "out_ckpt": c.checkpoint,
-               "telemetry": True}
+               "telemetry": True, "benchmarks": bool(self.cfg.capability_limits),
+               "bench_limits": self.cfg.capability_limits}
         c.tier = "T2"
         out = self.run(self.pot(), job, self.est_cost(self.cfg.t2_tokens, 1, ratio))
         ctl = self.control(parent.id, upto)
@@ -567,6 +577,8 @@ class Search:
         e = list(out["evals"].values())[-1]
         c.evaluations["current"] = e
         c.evaluations["T2"] = e
+        if out.get("capabilities"):
+            c.evaluations["capabilities"] = out["capabilities"]
         c.points["C"] = PointPair(candidate=self.pm(e, c.tokens_trained, c.flops_trained, c.cost, job["job_id"]),
                                   control=self.pm(ctl.evaluations[f"tokens_{upto}"], upto, run_id=ctl.id),
                                   control_id=ctl.id, status="measured")
@@ -631,10 +643,53 @@ class Search:
             c.points["C"] = PointPair(status="not_reached", reason="rejected at T1")
             self.keep_weights_only(c)   # kept for analysis (weights only)
         c.evaluations["diagnosis"] = diagnose(c, thr)
+        c.evaluations["role"] = self.role_of(c)
         self.archive.put(c, "decision")
         self.log(f"{c.id}: {c.status} - {c.evaluations['diagnosis']['category']}: "
                  f"{c.evaluations['diagnosis']['explanation']}")
         return c
+
+    def record_novelty(self, c: Candidate) -> None:
+        from evolution.novelty import score as novelty_score
+        root = ArchitectureSpec.from_dict(self.archive.get("root").spec)
+        others = [ArchitectureSpec.from_dict(o.spec) for o in self.archive.all()
+                  if o.id not in (c.id, "root") and o.parent_ids and o.status not in ("control", "rejected_t0")]
+        c.evaluations["novelty"] = novelty_score(ArchitectureSpec.from_dict(c.spec), root, others)
+        chain = ancestors(self.archive, c.parent_ids[0]) if c.parent_ids else []
+        c.evaluations["depth"] = {"generations": len(chain),
+                                  "accumulated_changes": len(c.modifications) +
+                                  sum(len(a.modifications) for a in chain)}
+
+    def role_of(self, c: Candidate) -> str:
+        """validated_winner > winner_candidate > exploratory_parent > rejected."""
+        if c.status in ("promoted", "selected"):
+            return "validated_winner" if c.evaluations.get("validated") else "winner_candidate"
+        d = c.evaluations.get("diagnosis") or {}
+        nov = (c.evaluations.get("novelty") or {}).get("novelty_vs_root", 0.0)
+        g = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
+        if (c.checkpoint and g is not None and g <= self.cfg.exploratory_tolerance
+                and nov >= self.cfg.min_exploratory_novelty
+                and d.get("category") in ("healing_incomplete", "transplant_damage", "no_effect",
+                                          "improved_not_confirmed")):
+            return "exploratory_parent"   # unconventional, still recovering or level: worth building on
+        return "rejected"
+
+    def pareto(self) -> list[str]:
+        """Non-dominated set on (gap to control: lower, FLOPs vs original: lower, novelty: higher)."""
+        root_f = self.archive.get("root").inference_flops_per_token or 1.0
+        pts = {}
+        for c in self.archive.all():
+            if not c.parent_ids or c.status in ("control", "rejected_t0", "proposed", "training"):
+                continue
+            g = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
+            if g is None:
+                continue
+            nov = (c.evaluations.get("novelty") or {}).get("novelty_vs_root", 0.0)
+            pts[c.id] = (g, (c.inference_flops_per_token or root_f) / root_f, -nov)
+        front = [a for a, va in pts.items()
+                 if not any(all(x <= y for x, y in zip(vb, va)) and vb != va for b, vb in pts.items() if b != a)]
+        self.state["pareto"] = front
+        return front
 
     def parent_bench(self, parent_id: str) -> Optional[dict]:
         """Measured throughput/memory of the parent on the same GPU type (cached)."""
@@ -794,51 +849,136 @@ class Search:
         out = [l for l in (lesson_line(c, thr) for c in self.archive.all()) if l]
         return out[-25:]
 
+    def assign_branch_kinds(self) -> None:
+        """Performance branches are judged on loss; exploratory ones on novelty and recovery."""
+        br = self.state["branches"]
+        if all("kind" in v for v in br.values()):
+            return
+        def gap(b):
+            c = self.archive.get(br[b]["best"])
+            g = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
+            return 1e9 if g is None else g
+        def nov(b):
+            c = self.archive.get(br[b]["best"])
+            if "novelty" not in c.evaluations:
+                self.record_novelty(c)
+                self.archive.put(c, "novelty")
+            return c.evaluations["novelty"]["novelty_vs_root"]
+        ranked = sorted(br, key=gap)
+        perf = ranked[: self.cfg.performance_branches]
+        rest = sorted([b for b in br if b not in perf], key=nov, reverse=True)
+        expl = rest[: self.cfg.exploratory_branches]
+        for b in br:
+            br[b]["kind"] = "performance" if b in perf else "exploratory"
+            br[b]["active"] = b in perf or b in expl
+            br[b]["stale"] = 0
+        self.log(f"branch kinds: performance {perf}, exploratory {expl}")
+        self._save_state()
+
+    def open_exploratory_branch(self) -> bool:
+        """Start a fresh exploratory branch from the original model (a radical idea)."""
+        n = sum(1 for b in self.state["branches"] if b.startswith("x"))
+        b = f"x{n + 1}"
+        self.state["branches"][b] = {"active": True, "best": "root", "stale": 0, "kind": "exploratory",
+                                     "seed_parent": "root"}
+        self.log(f"opened exploratory branch {b} from the original model")
+        self._save_state()
+        return True
+
+    def patience(self, kind: str) -> int:
+        return self.cfg.performance_patience if kind == "performance" else self.cfg.exploratory_patience
+
+    def branch_improved(self, b: str, c: Candidate) -> bool:
+        st = self.state["branches"][b]
+        best = self.archive.get(st["best"])
+        if st.get("kind", "performance") == "performance":
+            if c.status == "promoted" and (best.points["C"].candidate is None or
+                                           c.points["C"].candidate.val_loss < best.points["C"].candidate.val_loss):
+                st["best"] = c.id
+                return True
+            return False
+        # exploratory: more novel while still viable, or a winner
+        role = c.evaluations.get("role")
+        nov = (c.evaluations.get("novelty") or {}).get("novelty_vs_root", 0.0)
+        best_nov = (best.evaluations.get("novelty") or {}).get("novelty_vs_root", 0.0)
+        if role in ("validated_winner", "winner_candidate") or (role == "exploratory_parent" and nov > best_nov):
+            st["best"] = c.id
+            return True
+        return False
+
     def evolve(self):
-        """Stage 4: cycles over the active branches until budget/plateau/target."""
-        while self.state["cycle"] < self.cfg.max_cycles:
-            active = [b for b, s in self.state["branches"].items() if s["active"]]
+        """Stage 4: cycles over performance and exploratory branches until the budget or progress stops it."""
+        self.assign_branch_kinds()
+        while self.cfg.max_cycles is None or self.state["cycle"] < self.cfg.max_cycles:
+            br = self.state["branches"]
+            n_expl = sum(1 for v in br.values() if v["active"] and v.get("kind") == "exploratory")
+            if n_expl < self.cfg.exploratory_branches and self.can_afford_t1() and \
+                    self.ledger.available("architect_api") >= getattr(self.architect, "max_cost_per_call", 0):
+                self.open_exploratory_branch()
+                continue
+            active = [b for b, v in br.items() if v["active"]]
             if not active:
                 if not self.reopen_branch():
                     self.log("no active branches left")
                     break
                 continue
-            if self.trained_count() >= self.cfg.max_trained_candidates or not self.can_afford_t1():
-                self.log("exploration allocation exhausted or candidate target reached")
+            if (self.cfg.max_trained_candidates and self.trained_count() >= self.cfg.max_trained_candidates) \
+                    or not self.can_afford_t1():
+                self.log("exploration allocation exhausted (or candidate cap reached)")
+                break
+            if self.state.get("stalled_cycles", 0) >= self.cfg.stall_cycles:
+                self.log(f"no new winner or exploratory parent in {self.cfg.stall_cycles} cycles: search stopped")
                 break
             cycle = self.state["cycle"] + 1
             plans = self.state.setdefault("cycle_plans", {})
+            progress = False
             for b in active:
                 plan_key = f"{cycle}/{b}"
                 plan = plans.get(plan_key, {})
                 if plan.get("done"):
+                    progress = progress or plan.get("progress", False)
                     continue  # resumed: this branch already finished this cycle
                 if not self.can_afford_t1():
                     break
+                kind = br[b].get("kind", "performance")
                 if "parent" in plan:
                     parent = self.archive.get(plan["parent"])
                 else:
+                    w = (SelectionWeights(performance=1.0, novelty=0.2) if kind == "performance"
+                         else SelectionWeights(performance=0.4, novelty=1.5, trajectory=0.8))
                     pick = select_parent(self.archive, self.rng, active_branches=[b],
-                                         root_flops=self.state["root_flops_fwd"])
-                    if pick is None:
+                                         root_flops=self.state["root_flops_fwd"], w=w)
+                    if pick is None and br[b].get("seed_parent"):
+                        parent = self.archive.get(br[b]["seed_parent"])
+                    elif pick is None:
                         continue
-                    parent = self.archive.get(pick.id)
+                    else:
+                        parent = self.archive.get(pick.id)
                     if parent.checkpoint is None:
                         continue
                     plan = plans[plan_key] = {"parent": parent.id}
                     self._save_state()
-                context = {"lessons": self.lessons(), "branches": active,
-                           "branch_bests": [self.state["branches"][x]["best"] for x in active],
+                objective = (
+                    "PERFORMANCE branch: beat the control by more than the threshold at C. Combine several "
+                    "interacting structural changes if they reinforce each other." if kind == "performance" else
+                    "EXPLORATORY branch: maximise structural novelty (recurrence, weight sharing, branching, "
+                    "learned merges, heterogeneous widths, attention-only / MLP-only blocks, new graphs) while "
+                    "staying viable. Propose bold multi-change structures; temporary underperformance is "
+                    "acceptable if healing can recover it.")
+                context = {"lessons": self.lessons(), "branches": active, "branch_kind": kind,
+                           "objective": objective,
+                           "branch_bests": [br[x]["best"] for x in active],
                            "exploration_so_far": exploration_summary(self.archive.all()),
+                           "parent_novelty": self.archive.get(parent.id).evaluations.get("novelty"),
                            "exploration_priority": (
-                               "Most attempts so far changed MLP widths or block counts. Prioritise structural "
-                               "ideas that have been tried least: recurrence (loops), weight sharing, branching, "
-                               "skip connectivity, heterogeneous widths, or a new graph. At least one proposal "
-                               "per call should use one of these."),
+                               "Optimise for BOTH novelty and performance. Most attempts so far changed MLP widths "
+                               "or block counts. Prefer ideas tried least: recurrence, weight sharing, branching, "
+                               "skip connectivity, learned merges, heterogeneous widths, or a new graph. Each "
+                               "proposal may contain several interacting operations (up to 8)."),
                            "max_iterations": self.cfg.max_iterations, "max_param_growth": self.cfg.max_param_growth,
                            "remaining": {"exploration_dollars": round(self.ledger.available("exploration"), 2),
-                                         "approx_T1_cost": round(self.est_cost(self.cfg.t1_tokens, 2), 3),
-                                         "trained_candidates_left": self.cfg.max_trained_candidates - self.trained_count()}}
+                                         "architect_dollars": round(self.ledger.available("architect_api"), 2),
+                                         "approx_T1_cost": round(self.est_cost(self.cfg.t1_tokens, 2), 3)}}
                 if "proposals" in plan:
                     proposals = [Proposal.model_validate(p) for p in plan["proposals"]]
                 else:
@@ -852,29 +992,23 @@ class Search:
                     c = self.t0(prop, b, parent.generation + 1)
                     if c is None or not self.can_afford_t1():
                         continue
-                    c = self.evaluate_candidate(c, promote_best=False)
-                    best = self.archive.get(self.state["branches"][b]["best"])
-                    if c.status == "promoted" and (best.points["C"].candidate is None or
-                                                   c.points["C"].candidate.val_loss < best.points["C"].candidate.val_loss):
-                        self.state["branches"][b]["best"] = c.id
-                        improved = True
-                improved = improved or self.state["branches"][b]["best"] in [
-                    c.id for c in self.archive.all() if (c.proposal or {}).get("_key") in
-                    {self.proposal_key(p) for p in proposals} and c.status == "promoted"]
-                st = self.state["branches"][b]
+                    c = self.evaluate_candidate(c, promote_best=(kind == "exploratory"))
+                    improved = self.branch_improved(b, c) or improved
+                    if c.evaluations.get("role") in ("validated_winner", "winner_candidate", "exploratory_parent"):
+                        plan["progress"] = progress = True
+                st = br[b]
                 st["stale"] = 0 if improved else st["stale"] + 1
                 plan["done"] = True
-                if st["stale"] >= self.cfg.patience:
+                if st["stale"] >= self.patience(kind):
                     st["active"] = False
-                    self.log(f"branch {b} closed after {st['stale']} generations without improvement")
+                    self.log(f"{kind} branch {b} closed after {st['stale']} generations without improvement")
                 self._save_state()
             self.state["cycle"] = cycle  # only a fully finished cycle counts
+            self.state["stalled_cycles"] = 0 if progress else self.state.get("stalled_cycles", 0) + 1
+            self.pareto()
             self._save_state()
             if self.on_cycle_end:
                 self.on_cycle_end(cycle)
-            if all(s["stale"] >= self.cfg.patience for s in self.state["branches"].values()):
-                self.log("improvements plateaued in every branch")
-                break
 
     def ask_architect(self, plan: dict, parent: Candidate, context: dict, job_id: str):
         """Journaled, detached architect call: survives pauses and never pays twice."""

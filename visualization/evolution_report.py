@@ -235,6 +235,59 @@ def chart_gaps(rows: list[dict], thr: float, static=False) -> str:
     return "".join(s)
 
 
+def chart_novelty(archive: Archive, pareto: list[str], thr: float, static=False) -> str:
+    """x: novelty vs the original (higher = more unconventional), y: gap to control (lower = better)."""
+    pts = []
+    for c in archive.all():
+        if not c.parent_ids or c.status in ("control", "rejected_t0", "proposed", "training"):
+            continue
+        g, _ = latest_gap(c)
+        nov = (c.evaluations.get("novelty") or {}).get("novelty_vs_root")
+        if g is None or nov is None:
+            continue
+        pts.append((c, nov, g))
+    if not pts:
+        return ""
+    W, H, L, R, T, B = 680, 380, 70, 80, 40, 50
+    x1 = max(max(n for _, n, _ in pts) * 1.15, 0.2)
+    yr = max(max(abs(g) for _, _, g in pts), thr) * 1.2
+    X = lambda v: L + v / x1 * (W - L - R)  # noqa: E731
+    Y = lambda v: T + (yr - v) / (2 * yr) * (H - T - B)  # noqa: E731
+    s = [_svg_open(W, H, "Novelty versus performance", static)]
+    s.append(f"<rect class='band' x='{L}' y='{Y(thr):.1f}' width='{W - L - R}' height='{Y(-thr) - Y(thr):.1f}'/>")
+    s.append(f"<text class='t2' x='{W - R - 4}' y='{Y(thr) - 4:.1f}' text-anchor='end'>within noise</text>")
+    for v in (-yr * 0.8, -yr * 0.4, 0, yr * 0.4, yr * 0.8):
+        s.append(f"<line class='ax' x1='{L}' x2='{W - R}' y1='{Y(v):.1f}' y2='{Y(v):.1f}' stroke-width='1'/>")
+        s.append(f"<text class='t2' x='{L - 6}' y='{Y(v) + 4:.1f}' text-anchor='end'>{v:+.3f}</text>")
+    for k in range(5):
+        v = k * x1 / 4
+        s.append(f"<text class='t2' x='{X(v):.1f}' y='{H - B + 16}' text-anchor='middle'>{v:.2f}</text>")
+    s.append(f"<text class='t' x='{(L + W - R) / 2}' y='{H - 8}' text-anchor='middle'>structural novelty vs the original (0 = same graph)</text>")
+    s.append(f"<text class='t' transform='translate(14 {(T + H - B) / 2}) rotate(-90)' text-anchor='middle'>gap to control (lower is better)</text>")
+    s.append(f"<text class='t2' x='{W - R - 4}' y='{H - B - 6}' text-anchor='end'>novel and better ↘</text>")
+    role_cls = {"validated_winner": "s1", "winner_candidate": "s1", "exploratory_parent": "s3"}
+    for c, nov, g in pts:
+        role = c.evaluations.get("role", "rejected")
+        cls = role_cls.get(role, "s2")
+        filled = role in role_cls
+        look = f"class='{cls} ring' stroke-width='2'" if filled else f"class='{cls}' fill-opacity='0' stroke-width='2'"
+        r = 7 if c.id in pareto else 5
+        tip = (f"{c.id}: novelty {nov:.2f}, gap {g:+.4f}, {role}"
+               + (" (Pareto frontier)" if c.id in pareto else "")
+               + f" | {', '.join((c.evaluations.get('novelty') or {}).get('mechanisms', [])) or 'no new mechanisms'}")
+        s.append(f"<circle {look} data-tip='{esc(tip)}' cx='{X(nov):.1f}' cy='{Y(g):.1f}' r='{r}'><title>{esc(tip)}</title></circle>")
+        if c.id in pareto:
+            s.append(f"<text class='t2' x='{X(nov) + 9:.1f}' y='{Y(g) - 7:.1f}'>{esc(c.id)}</text>")
+    lx = L + 8
+    for cls, lab, filled in (("s1", "winner", True), ("s3", "exploratory parent", True), ("s2", "rejected", False)):
+        look = f"class='{cls}'" if filled else f"class='{cls}' fill-opacity='0' stroke-width='2'"
+        s.append(f"<circle {look} cx='{lx}' cy='{T - 22}' r='5'/><text class='t2' x='{lx + 10}' y='{T - 18}'>{lab}</text>")
+        lx += 30 + 7 * len(lab)
+    s.append(f"<text class='t2' x='{lx + 10}' y='{T - 18}'>larger dot = Pareto frontier</text>")
+    s.append("</svg>")
+    return "".join(s)
+
+
 def chart_budget(pots: dict, static=False) -> str:
     names = [k for k in pots if pots[k]["allocated"] > 0]
     W, L, R, T = 680, 120, 170, 10
@@ -402,7 +455,11 @@ def collect(archive: Archive) -> list[dict]:
         if fv is None and c.inference_flops_per_token and parent.inference_flops_per_token:
             fv = c.inference_flops_per_token / parent.inference_flops_per_token
         gap, point = latest_gap(c)
+        nv = c.evaluations.get("novelty") or {}
         rows.append({"id": c.id, "status": c.status, "gap": gap, "point": point,
+                     "role": c.evaluations.get("role", "—"), "novelty": nv.get("novelty_vs_root"),
+                     "mechanisms": ", ".join(nv.get("mechanisms", [])),
+                     "depth": (c.evaluations.get("depth") or {}).get("generations"),
                      "gap_B": c.points["B"].gap, "gap_C": c.points["C"].gap,
                      "flops_pct": 100 * fv if fv else 100.0,
                      "changes": "; ".join(describe_op(m) for m in c.modifications)})
@@ -527,6 +584,7 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
               "blocks": chart_structure_timeline(archive, "blocks", "number of blocks (layers)", True),
               "neurons": chart_structure_timeline(archive, "neurons", "total MLP neurons", True),
               "params": chart_structure_timeline(archive, "params", "parameters (millions)", True),
+              "novelty": chart_novelty(archive, state.get("pareto", []), thr, True),
               "budget": chart_budget(budget["pots"], True)}
     root = archive.get("root")
     charts["arch_root"] = arch_diagram(ArchitectureSpec.from_dict(root.spec), None, "Original Qwen3-0.6B", True)
@@ -545,18 +603,29 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
           f"Generated {time.strftime('%Y-%m-%d %H:%M')} from the experiment archive. "
           f"Screening threshold {thr:.4f}; gap = candidate loss − control loss (negative is better).", "",
           f"Spent ${budget['spent']:.2f} of ${budget['total_budget']:.0f}.", ""]
-    for k, title in (("efficiency", "Quality versus compute"), ("gaps", "Gap to the control, per candidate"),
+    for k, title in (("novelty", "Novelty versus performance (Pareto frontier marked)"),
+                     ("efficiency", "Quality versus compute"), ("gaps", "Gap to the control, per candidate"),
                      ("blocks", "Number of blocks (layers) per candidate"),
                      ("neurons", "Total MLP neurons per candidate"), ("params", "Parameters per candidate"),
                      ("arch_root", "The original architecture (bar height = MLP neurons per block)"),
                      ("budget", "Budget by pot")):
         if charts[k]:
             md += [f"## {title}", "", f"![{title}](charts/{k}.svg)", ""]
-    md += ["## Candidates", "", "| Candidate | Changes | FLOPs vs parent | Gap B | Gap C | Status |",
-           "|---|---|---|---|---|---|"]
+    groups = {"validated_winner": "Validated winners", "winner_candidate": "Winner candidates (not yet validated)",
+              "exploratory_parent": "Exploratory parents (unconventional, still viable)"}
+    md += ["## Winners and exploratory parents", ""]
+    for role, title in groups.items():
+        ids = [r["id"] for r in rows if r["role"] == role]
+        md.append(f"- **{title}:** {', '.join(ids) if ids else 'none yet'}")
+    md += [f"- **Pareto frontier** (gap, FLOPs, novelty): {', '.join(state.get('pareto', [])) or 'not computed yet'}", ""]
+    md += ["## Candidates", "",
+           "| Candidate | Changes | Mechanisms | Novelty | Depth | FLOPs vs parent | Gap B | Gap C | Role |",
+           "|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        md.append(f"| {r['id']} | {mdc(r['changes'])} | {r['flops_pct']:.1f}% | {f4(r['gap_B'])} | "
-                  f"{f4(r['gap_C'])} | {r['status']} |")
+        nov = "—" if r["novelty"] is None else f"{r['novelty']:.2f}"
+        md.append(f"| {r['id']} | {mdc(r['changes'])} | {mdc(r['mechanisms']) or '—'} | {nov} | "
+                  f"{r['depth'] if r['depth'] is not None else '—'} | {r['flops_pct']:.1f}% | {f4(r['gap_B'])} | "
+                  f"{f4(r['gap_C'])} | {r['role']} |")
     md += ["", "## Architect calls", ""]
     if not acts:
         md.append("No architect calls yet.")
@@ -581,7 +650,8 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
     # ---------------- html
     css_vars = lambda i: (f"--s1:{S1[i]};--s2:{S2[i]};--s3:{S3[i]};--text:{TEXT[i]};--text2:{TEXT2[i]};"  # noqa: E731
                           f"--grid:{GRID[i]};--surf:{SURF[i]};--band:{BAND[i]};")
-    live = {"efficiency": chart_efficiency(rows, thr), "gaps": chart_gaps(rows, thr),
+    live = {"novelty": chart_novelty(archive, state.get("pareto", []), thr),
+            "efficiency": chart_efficiency(rows, thr), "gaps": chart_gaps(rows, thr),
             "blocks": chart_structure_timeline(archive, "blocks", "number of blocks (layers)"),
             "neurons": chart_structure_timeline(archive, "neurons", "total MLP neurons"),
             "params": chart_structure_timeline(archive, "params", "parameters (millions)"),
@@ -603,8 +673,11 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
         act_html.append(f"<div class='card'><h3>Call {a['n']} — parent {esc(a['parent'])} "
                         f"<span class='muted'>${a['cost']:.3f}, {a['seconds'] or 0:.0f} s</span></h3>{obs}{''.join(ps)}</div>")
     table = "".join(f"<tr><td><a href='#{esc(r['id'])}'>{esc(r['id'])}</a></td><td>{esc(r['changes'])}</td>"
+                    f"<td>{esc(r['mechanisms'] or '—')}</td>"
+                    f"<td>{'—' if r['novelty'] is None else format(r['novelty'], '.2f')}</td>"
+                    f"<td>{'—' if r['depth'] is None else r['depth']}</td>"
                     f"<td>{r['flops_pct']:.1f}%</td><td>{f4(r['gap_B'])}</td><td>{f4(r['gap_C'])}</td>"
-                    f"<td>{esc(r['status'])}</td></tr>" for r in rows)
+                    f"<td>{esc(r['role'])}</td></tr>" for r in rows)
     page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>What the architect did</title><style>
 .viz-root{{color-scheme:light;{css_vars(0)}}}
 @media (prefers-color-scheme: dark){{:root:where(:not([data-theme="light"])) .viz-root{{color-scheme:dark;{css_vars(1)}}}}}
@@ -626,6 +699,11 @@ svg [data-tip]{{cursor:default}} svg{{max-width:100%;height:auto}}
 <h1>What the architect did</h1>
 <p class='muted'>Generated {time.strftime('%Y-%m-%d %H:%M')}. Screening threshold {thr:.4f}; gap = candidate loss − control loss
 (negative is better). Spent ${budget['spent']:.2f} of ${budget['total_budget']:.0f}.</p>
+<h2>Novelty versus performance</h2>
+<p class='muted'>Winners: {esc(', '.join(r['id'] for r in rows if r['role'] in ('validated_winner', 'winner_candidate')) or 'none yet')}.
+Exploratory parents: {esc(', '.join(r['id'] for r in rows if r['role'] == 'exploratory_parent') or 'none yet')}.
+Pareto frontier: {esc(', '.join(state.get('pareto', [])) or 'not computed yet')}.</p>
+{live['novelty'] or '<p class=muted>No trained candidates with novelty scores yet.</p>'}
 <h2>Quality versus compute</h2>{live['efficiency'] or '<p class=muted>No trained candidates yet.</p>'}
 <h2>Gap to the control, per candidate</h2>{live['gaps'] or ''}
 <h2>How the structure changed</h2>
@@ -634,7 +712,7 @@ svg [data-tip]{{cursor:default}} svg{{max-width:100%;height:auto}}
 <h2>The original architecture</h2>
 <p class='muted'>Bar height = MLP neurons per block; dot = the block has attention. Each candidate card below shows
 its own diagram with changed blocks in blue and new blocks in orange.</p>{live['arch_root']}
-<h2>Candidates</h2><table><tr><th>Candidate</th><th>Changes</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Status</th></tr>{table}</table>
+<h2>Candidates</h2><table><tr><th>Candidate</th><th>Changes</th><th>Mechanisms</th><th>Novelty</th><th>Depth</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Role</th></tr>{table}</table>
 <h2>Budget by pot</h2>{live['budget']}
 <h2>Architect calls</h2>{''.join(act_html) or '<p class=muted>No architect calls yet.</p>'}
 <h2>Candidate details</h2>{cards}

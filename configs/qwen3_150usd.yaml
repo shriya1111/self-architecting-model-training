@@ -64,11 +64,15 @@ search:
   t1_tokens: 1000000
   t2_tokens: 5000000
   t3_tokens: 15000000
-  max_branches: 3
+  max_branches: 4
+  performance_branches: 2
+  exploratory_branches: 2
   proposals_per_cycle: 4      # proposals per architect call (one call per active branch per cycle)
-  max_cycles: 20
-  patience: 4                 # cycles without improvement before a branch closes
-  max_trained_candidates: 50  # upper bound only: the $35 exploration and $4 architect pots decide when to stop
+  max_cycles: null            # no cycle cap: budget and search progress decide
+  performance_patience: 2     # performance branches close after 2 unsuccessful generations
+  exploratory_patience: 4     # exploratory branches get more room while novel and recovering
+  stall_cycles: 4             # stop after 4 cycles with no new winner or exploratory parent
+  max_trained_candidates: null  # no candidate cap: the $35 exploration and $4 architect pots decide
   noise_multiplier: 2.0
   retention_tolerance: 0.02
   max_param_growth: 0.25

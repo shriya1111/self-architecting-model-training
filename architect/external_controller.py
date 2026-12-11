@@ -50,6 +50,9 @@ Rules:
   automatically better. NO_CHANGE is a valid answer.
 - Resource limits: widths multiples of 64; loops at most {max_iter} iterations; total parameters at
   most {max_growth:.0%} above the original model.
+- The research goal is the MOST UNCONVENTIONAL architecture that still beats the control: you are
+  optimising for both structural novelty and performance. Follow "objective" for the branch you are
+  working on (performance or exploratory). A proposal may combine several interacting operations.
 - Learn from the archive: failed experiments are as informative as successful ones. Explain your
   reasoning in "expected_benefit" and "risks"; it is recorded for later analysis.
 

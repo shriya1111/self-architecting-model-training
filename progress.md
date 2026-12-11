@@ -302,6 +302,29 @@ There were three calls on Qwen3-14B (190 s, 100 s and 100 s of wall time), each 
 - **What that means in practice:** at the measured costs (about $0.13–0.20 for a short-trained candidate and control, $0.30 more for extended training, about $1 for seed replicates of a promoted candidate, about $0.08–0.15 per architect call), the architect pot will likely run out before 50 candidates. That's roughly 25–40 calls.
 - **Protected:** the confirmation ($15), consolidation ($35), baseline ($35) and final-evaluation ($8) pots aren't touched by exploration.
 
-## 21. Next
+## 21. Research objective: the most unconventional architecture that still wins
 
-Apply this round's code on the MacBook and resume exploration. That reattaches to cand_009 and repeats nothing. It continues until exploration completes, then stops.
+Your objective changed the search as follows (code ready, 64 tests pass):
+
+- **Two goals at once:** every candidate gets a **structural-novelty** score.
+  - It counts mechanisms rather than sizes: loops, extra loop passes, shared blocks, multi-input nodes, learned merges, width boundaries, attention-only and MLP-only blocks, mixed residual widths, spread of MLP widths, depth change, untied output.
+  - `novelty_vs_root` measures distance from the original graph; `novelty_vs_archive` measures distance from the nearest other candidate.
+  - Parent selection and the architect's instructions use novelty together with loss.
+- **Diverse branches:** 2 **performance** branches, judged on loss against the control, and 2 **exploratory** branches, which select parents for novelty and recovery.
+  - When an exploratory branch closes, a new one is opened from the original model for a radical idea.
+- **Several interacting changes per proposal:** up to 8 operations each. The architect is told this explicitly.
+- **Room to underperform temporarily:** an unconventional candidate (novelty ≥ 0.10) that is level, healing, or recovering from transplant damage stays an **exploratory parent** if its gap is within 0.05. It is selected at full weight, and changes keep building up along its lineage.
+- **Separate categories:** *validated winners* (beat the control on every seed), *winner candidates* (not yet validated), *exploratory parents*, and rejected.
+- **Branch closing:** performance branches close after **2** unsuccessful generations; exploratory branches after **4**, and only when they stop producing more novel viable candidates.
+- **No arbitrary caps:** `max_trained_candidates` and `max_cycles` are removed. The search stops when the $35 exploration or $4 architect pot runs out, or after 4 cycles with no new winner or exploratory parent.
+- **Tracked for every candidate:** novelty, mechanisms used, lineage depth (generations and accumulated changes), loss, retention, capabilities (ARC-Easy and HellaSwag subsets of 200 items at point C), parameters, FLOPs, measured throughput and memory, and cost.
+- **Pareto frontier:** across gap to control, FLOPs relative to the original, and novelty. It's recomputed every cycle and shown in the reports.
+- **Supported vs unsupported mechanisms:** documented in [`docs/mechanisms.md`](docs/mechanisms.md).
+  - **Supported:** heterogeneous widths and neuron counts, blocks of all three types, fixed-count recurrence, weight sharing, branches, skips, learned merges, new graphs, crossover.
+  - **Needs extensions:** dynamic computation (adaptive halting), mixture-of-experts routing, conditional execution, alternative attention, state-space layers, and cross-layer KV/memory.
+
+**Expectation:** with about $33 of exploration left, a few million tokens per candidate and fair compute-matched comparisons, a *substantial* win over both the original model and the matched baseline is unlikely. Every result, positive or negative, will be reported as measured.
+
+## 22. Next
+
+Apply this round on the MacBook, then resume exploration until the budget or search progress stops it.

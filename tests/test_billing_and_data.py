@@ -462,3 +462,56 @@ def test_schema_constrains_ops_and_block_ids():
     assert "embedding" in by_name["add_skip"]["properties"]["src"]["enum"]
     assert by_name["add_loop"]["properties"]["iterations"]["maximum"] == 4
     assert all(o["additionalProperties"] is False for o in ops)
+
+
+def test_novelty_rewards_mechanisms_not_size():
+    from evolution.novelty import score as novelty_score
+    from migration import layer_migration as L
+    from migration import width_migration as W
+    from migration.weight_transfer import fresh_state
+    root = tiny_spec()
+    sd = fresh_state(root)
+    wider = W.widen_mlp(root, sd, "block_1", 192).spec                       # hyperparameter-style change
+    looped = L.add_loop(root, sd, ["block_1", "block_2"], 2).spec              # new mechanism
+    shared = L.share_weights(looped, fresh_state(looped), "block_3", "block_0").spec
+    n_w = novelty_score(wider, root, [])["novelty_vs_root"]
+    n_l = novelty_score(looped, root, [])["novelty_vs_root"]
+    n_s = novelty_score(shared, root, [])
+    assert n_w < n_l < n_s["novelty_vs_root"]
+    assert set(n_s["mechanisms"]) >= {"recurrence", "weight sharing"}
+    assert novelty_score(root, root, [])["novelty_vs_root"] == 0
+
+
+def test_roles_pareto_and_branch_kinds(tmp_path):
+    from evolution.archive import PointMetrics, PointPair
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    s.state["threshold"] = 0.004
+    root = s.archive.get("root")
+    root.inference_flops_per_token = 100.0
+    s.archive.put(root)
+
+    def add(cid, gap_a, gap_b, nov, flops, status="rejected", diag="healing_incomplete"):
+        c = Candidate(id=cid, parent_ids=["root"], spec=tiny_spec().to_dict(), fingerprint=cid, status=status,
+                      branch=cid, checkpoint="ck", inference_flops_per_token=flops)
+        c.points["A"] = PointPair(candidate=PointMetrics(val_loss=3 + gap_a), control=PointMetrics(val_loss=3.0),
+                                  status="measured")
+        c.points["B"] = PointPair(candidate=PointMetrics(val_loss=3 + gap_b), control=PointMetrics(val_loss=3.0),
+                                  status="measured")
+        c.evaluations.update(novelty={"novelty_vs_root": nov}, diagnosis={"category": diag})
+        c.evaluations["role"] = s.role_of(c)
+        s.archive.put(c)
+        return c
+    a = add("cand_a", 0.0, 0.001, 0.02, 100.0, diag="no_effect")        # conventional, level
+    b = add("cand_b", 0.10, 0.03, 0.40, 110.0)                           # novel, recovering
+    c = add("cand_c", 0.20, 0.15, 0.60, 120.0, diag="architecture_worse")
+    assert a.evaluations["role"] == "rejected"                            # not novel enough to explore
+    assert b.evaluations["role"] == "exploratory_parent"
+    assert c.evaluations["role"] == "rejected"
+    front = s.pareto()
+    assert "cand_a" in front and "cand_b" in front                        # best gap vs most viable novelty
+    s.state["branches"] = {x: {"active": True, "best": x, "stale": 0} for x in ("cand_a", "cand_b", "cand_c")}
+    s.cfg.performance_branches, s.cfg.exploratory_branches = 1, 1
+    s.assign_branch_kinds()
+    kinds = {k: v["kind"] for k, v in s.state["branches"].items()}
+    assert kinds["cand_a"] == "performance" and kinds["cand_c"] == "exploratory"
+    assert s.patience("performance") == 2 and s.patience("exploratory") == 4

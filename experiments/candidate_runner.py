@@ -279,6 +279,12 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
         if job.get("telemetry"):
             out["telemetry"] = collect(model, streams["select"], device=env.device,
                                        seq_len=min(256, env.eval["seq_len"]))
+        if job.get("benchmarks") and env.bench_dir and env.tokenizer and Path(env.bench_dir).exists():
+            from transformers import AutoTokenizer
+            from evaluation.benchmarks import run_suite
+            tok = AutoTokenizer.from_pretrained(env.tokenizer)
+            out["capabilities"] = run_suite(model, env.bench_dir, tok, env.device,
+                                            job.get("bench_limits") or env.bench_limits)
         if job.get("out_ckpt") and not out.get("nonfinite"):
             save_checkpoint(job["out_ckpt"], spec, model.state_dict(),
                             opt if job.get("keep_optimizer", True) else None, env.store_dtype)
