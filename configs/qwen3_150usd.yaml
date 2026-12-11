@@ -57,7 +57,7 @@ architect:
   max_cost_per_call: 0.40     # reservation (and so runtime cap, ~8 min) per call, incl. cold start
   download_max_cost: 0.25     # one-time CPU job that puts the weights on the volume
   temperature: 0.7
-  max_tokens: 4096
+  max_tokens: 6144            # room for 4 proposals with reasoning
 
 search:
   ckpt_root: /vol/checkpoints
@@ -65,10 +65,10 @@ search:
   t2_tokens: 5000000
   t3_tokens: 15000000
   max_branches: 3
-  proposals_per_cycle: 2
-  max_cycles: 12
-  patience: 2
-  max_trained_candidates: 10
+  proposals_per_cycle: 4      # proposals per architect call (one call per active branch per cycle)
+  max_cycles: 20
+  patience: 4                 # cycles without improvement before a branch closes
+  max_trained_candidates: 50  # upper bound only: the $35 exploration and $4 architect pots decide when to stop
   noise_multiplier: 2.0
   retention_tolerance: 0.02
   max_param_growth: 0.25

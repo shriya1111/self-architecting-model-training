@@ -288,6 +288,20 @@ There were three calls on Qwen3-14B (190 s, 100 s and 100 s of wall time), each 
   - a diagram of the original model
 - **Reports published every cycle:** after each completed evolution cycle, and when exploration ends, `report/` is regenerated and pushed to this branch from the MacBook.
 
-## 20. Next
+## 20. Broader search (your request)
+
+| Limit | Before | Now |
+|---|---|---|
+| `max_trained_candidates` | 10 | **50**, an upper bound only |
+| `max_cycles` | 12 | 20 |
+| `proposals_per_cycle` | 2 | 4 |
+| `patience` | 2 | 4 |
+| architect `max_tokens` | 4096 | 6144, so 4 proposals with reasoning fit |
+
+- **The money still decides:** the ledger stops exploration when the $35 exploration pot can't cover the next candidate and its control, or when the $4 architect pot can't cover the next call.
+- **What that means in practice:** at the measured costs (about $0.13–0.20 for a short-trained candidate and control, $0.30 more for extended training, about $1 for seed replicates of a promoted candidate, about $0.08–0.15 per architect call), the architect pot will likely run out before 50 candidates. That's roughly 25–40 calls.
+- **Protected:** the confirmation ($15), consolidation ($35), baseline ($35) and final-evaluation ($8) pots aren't touched by exploration.
+
+## 21. Next
 
 Apply this round's code on the MacBook and resume exploration. That reattaches to cand_009 and repeats nothing. It continues until exploration completes, then stops.
