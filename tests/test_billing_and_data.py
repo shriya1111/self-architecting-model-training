@@ -666,3 +666,9 @@ def test_new_parameters_get_a_faster_learning_rate():
     moved = {n: (p.detach() - before[n]).abs().mean().item() for n, p in m.named_parameters()}
     slow = [v for n, v in moved.items() if n not in fast and names[n].dim() == 2]
     assert moved[fast[0]] > 3 * (sum(slow) / len(slow))
+
+
+def test_deploy_mismatch_is_retryable():
+    from experiments.progressive_evaluation import Search
+    assert Search.timeout_retryable({"status": "failed", "error":
+                                     "TypeError: TrainConfig.__init__() got an unexpected keyword argument 'x'"})

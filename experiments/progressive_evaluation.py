@@ -155,8 +155,11 @@ class Search:
     @staticmethod
     def timeout_retryable(rec: dict) -> bool:
         err = rec.get("error") or ""
+        # our own causes, never the architecture's: a runtime allowance that was too tight, or
+        # code deployed before a config change ("unexpected keyword argument")
         return (rec.get("status") == "failed" and not rec.get("retried")
-                and ("hit its timeout" in err or "runtime allowance" in err))
+                and ("hit its timeout" in err or "runtime allowance" in err
+                     or "unexpected keyword argument" in err))
 
     def est_cost(self, tokens: float, n_evals: int = 1, flops_ratio: float = 1.0) -> float:
         # a reservation is only a ceiling (billing uses measured time), so it is generous:
@@ -188,7 +191,8 @@ class Search:
             journal[jid + "#timeout"] = rec
             del journal[jid]
             rec, max_cost = None, 2 * max_cost
-            self.log(f"job {jid} hit its runtime allowance; retrying once with ${max_cost:.2f}")
+            self.log(f"job {jid} failed for a reason of our own ({(journal[jid + '#timeout'].get('error') or '')[:60]}); "
+                     f"retrying once with ${max_cost:.2f}")
             retried = True
         else:
             retried = False
