@@ -507,13 +507,31 @@ class Search:
         d = proposal.model_dump()
         return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
+    @staticmethod
+    def proposal_core(d: dict) -> str:
+        """What a proposal does (parent, kind, normalized operations, graph), ignoring its prose
+        and any fields added to the proposal format later, so resumes match old records."""
+        from evolution.mutation import normalize_op
+        ops = []
+        for o in d.get("ops") or []:
+            try:
+                ops.append(normalize_op(o)[0])
+            except Exception:
+                ops.append(o)
+        core = {"kind": d.get("kind", "modify"), "parent": d.get("parent"), "ops": ops,
+                "new_spec": d.get("new_spec"), "crossover_with": d.get("crossover_with"),
+                "take_from_b": d.get("take_from_b") or []}
+        return json.dumps(core, sort_keys=True, default=str)
+
     def t0(self, proposal: Proposal, branch: Optional[str], generation: int) -> Optional[Candidate]:
         if proposal.kind == "no_change":
             self.log(f"architect chose NO_CHANGE for {proposal.parent}")
             return None
         key = self.proposal_key(proposal)
+        core = self.proposal_core(proposal.model_dump())
         for existing in self.archive.all():  # resuming: the same proposal is the same candidate
-            if (existing.proposal or {}).get("_key") == key:
+            ep = existing.proposal or {}
+            if ep.get("_key") == key or (ep and self.proposal_core(ep) == core):
                 return None if existing.status == "rejected_t0" else existing
         r = validate_proposal(proposal, self.archive, self.limits(), self.cfg.min_novelty)
         cid = self.archive.next_id("cand")

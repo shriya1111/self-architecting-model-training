@@ -208,8 +208,9 @@ def apply_ops(spec: ArchitectureSpec, sd: dict, ops: list[dict], seed: int = 0,
             res = res.then(apply_op(res.spec, res.state_dict, op, seed=seed + i, importance=imp))
         except OpError:
             raise
-        except (ValueError, KeyError) as e:
-            raise OpError(f"operation {i} ({op.get('op')}) failed: {e}") from e
+        except (ValueError, KeyError, AttributeError, TypeError, IndexError) as e:
+            # any malformed operation is an invalid proposal, never a crash of the search
+            raise OpError(f"operation {i} ({op.get('op')}) failed: {type(e).__name__}: {e}") from e
     return res
 
 

@@ -591,3 +591,12 @@ def test_search_benchmarks_only_listed(tmp_path):
     finally:
         B.multiple_choice_accuracy = orig
     assert set(out) == {"arc_easy"} and seen == [2]
+
+
+def test_proposal_core_ignores_prose_and_aliases():
+    from experiments.progressive_evaluation import Search
+    a = {"kind": "modify", "parent": "p", "ops": [{"op": "add_parallel_branch", "src": "b1", "dst": "b2",
+                                                    "id": "x", "type": "mlp-only"}], "expected_benefit": "a"}
+    b = {**a, "ops": [{**a["ops"][0], "type": "mlp"}], "expected_benefit": "b", "new_field": 1}
+    assert Search.proposal_core(a) == Search.proposal_core(b)
+    assert Search.proposal_core(a) != Search.proposal_core({**a, "parent": "q"})

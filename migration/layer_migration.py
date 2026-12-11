@@ -292,6 +292,9 @@ def _append_input(new: ArchitectureSpec, sd: dict, dst: str, src: str) -> dict:
     Returns tensor overrides for the merge parameters so the function is unchanged.
     """
     c = new.inputs_of(dst)
+    if c is None:
+        raise ValueError(f"{dst!r} is not a node with inputs in this graph (nodes: "
+                         f"{', '.join(n.id for n in new.nodes)})")
     if src in c.from_:
         raise ValueError(f"{src} already feeds {dst}")
     n_old = len(c.from_)
