@@ -253,7 +253,9 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
                 continue
             left = None
             if job.get("max_runtime_s"):
-                left = job["max_runtime_s"] - (time.time() - t_start)
+                # leave time for the evaluations and the checkpoint save that follow training
+                left = (job["max_runtime_s"] - (time.time() - t_start)
+                        - min(120.0, 0.25 * job["max_runtime_s"]))
                 if left <= 0:
                     out["stopped_early"] = True
                     break

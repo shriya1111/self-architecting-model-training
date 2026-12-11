@@ -108,7 +108,8 @@ class Search:
         self.tokens_per_s = tokens_per_s
         self.eval_overhead_s = eval_overhead_s
         self.deadline: Optional[float] = None   # wall-clock time at which the CLI pauses (jobs keep running)
-        self.startup_allowance_s = 180.0          # billed container start-up when reattaching
+        self.startup_allowance_s = 180.0
+        self.startup_s = 90.0                     # container start + model load, in reservations          # billed container start-up when reattaching
         self.on_cycle_end = None                  # callback(cycle) - e.g. publish the reports
         self.spend_tag: Optional[str] = None      # sub-budget tag for jobs (see SearchConfig.tag_caps)
         self.rng = random.Random(cfg.seed)
@@ -150,9 +151,17 @@ class Search:
                               max_iterations=self.cfg.max_iterations, dim_multiple=self.cfg.dim_multiple,
                               seq_len=self.cfg.flops_seq_len)
 
+    @staticmethod
+    def timeout_retryable(rec: dict) -> bool:
+        err = rec.get("error") or ""
+        return (rec.get("status") == "failed" and not rec.get("retried")
+                and ("hit its timeout" in err or "runtime allowance" in err))
+
     def est_cost(self, tokens: float, n_evals: int = 1, flops_ratio: float = 1.0) -> float:
+        # a reservation is only a ceiling (billing uses measured time), so it is generous:
+        # container start-up, slower-than-FLOPs mechanisms (loops, halting) and eval/save time
         secs = tokens * flops_ratio / self.tokens_per_s + n_evals * self.eval_overhead_s
-        return 1.25 * secs / 3600 * self.cm.rate_per_hour + 0.001
+        return (1.5 * secs + self.startup_s) / 3600 * self.cm.rate_per_hour + 0.001
 
     def run(self, pot: str, job: dict, max_cost: float, gpu: Optional[str] = None) -> dict:
         """Reserve -> launch detached -> wait -> settle with the measured cost.
@@ -173,6 +182,15 @@ class Search:
         rec = journal.get(jid)
         if rec and rec["status"] == "done":
             return rec["out"]
+        if rec and rec["status"] == "failed" and self.timeout_retryable(rec):
+            # our own runtime estimate was too tight: one retry with twice the allowance
+            journal[jid + "#timeout"] = rec
+            del journal[jid]
+            rec, max_cost = None, 2 * max_cost
+            self.log(f"job {jid} hit its runtime allowance; retrying once with ${max_cost:.2f}")
+            retried = True
+        else:
+            retried = False
         if rec and rec["status"] == "failed":
             raise JobError(f"job {jid} already failed: {rec.get('error')}")
         tag = self.spend_tag
@@ -181,7 +199,9 @@ class Search:
             cm = self.cpu_cm if gpu == "cpu" else self.cost_models[gpu]
             job["gpu"] = gpu
             if tag and tag in self.cfg.tag_caps:
-                spent = self.state.setdefault("tag_spend", {}).get(tag, 0.0)
+                # from the journal, so failed and retried runs all count against the cap
+                spent = sum(r.get("cost") or 0.0 for r in journal.values() if r.get("tag") == tag)
+                self.state.setdefault("tag_spend", {})[tag] = spent
                 if spent + max_cost > self.cfg.tag_caps[tag] + 1e-9:
                     raise BudgetError(f"{tag}: ${spent:.2f} spent of its ${self.cfg.tag_caps[tag]:.2f} cap; "
                                       f"job {jid} needs up to ${max_cost:.2f}")
@@ -194,7 +214,8 @@ class Search:
                 self.log(f"job {jid} could not be launched: {e}")
                 raise
             rec = {"status": "running", "call_id": call_id, "reservation": res.id, "gpu": gpu, "pot": pot,
-                   "started": time.time(), "max_runtime_s": res.max_runtime_s, "tag": tag}
+                   "started": time.time(), "max_runtime_s": res.max_runtime_s, "tag": tag,
+                   "retried": retried or jid + "#timeout" in journal}
             journal[jid] = rec
             self._save_state()
         cm = self.cpu_cm if rec["gpu"] == "cpu" else self.cost_models[rec["gpu"]]
@@ -213,6 +234,10 @@ class Search:
                 cost = cm.cost(elapsed + idle)
                 self.ledger.settle(rec["reservation"], sum(cost.values()), cost, failed=True)
                 rec.update(status="failed", error=f"{type(e).__name__}: {e}", cost=sum(cost.values()))
+                if rec.get("tag"):   # failed runs count against a sub-budget cap too
+                    ts = self.state.setdefault("tag_spend", {})
+                    ts[rec["tag"]] = ts.get(rec["tag"], 0.0) + rec["cost"]
+                self._save_state()
                 self.log(f"job {jid} failed on {rec['gpu']}: {e}")
                 self.account_storage()
                 raise JobError(f"job {jid} failed: {e}") from e
@@ -616,6 +641,9 @@ class Search:
         Idempotent on resume: a candidate that already has a decision is returned as is,
         so its tokens and cost are never counted twice (they set every later data offset).
         """
+        if c.status == "failed" and any(k.startswith(c.id + "/") and self.timeout_retryable(r)
+                                        for k, r in self.state.get("jobs", {}).items()):
+            c.status, c.status_reason = "proposed", None    # one retry after a runtime-allowance timeout
         if c.status in ("promoted", "rejected", "failed", "selected"):
             return c
         thr = self.state["threshold"]

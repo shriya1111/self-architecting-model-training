@@ -368,8 +368,6 @@ def _run_stages(args, cfg, s):
                 publish_reports(cfg, s, "after the four starting experiments")
                 s.state["initial_published"] = True
                 s._save_state()
-            else:
-                s.initial_experiments()
             if cfg["search"].get("adaptive_validation"):
                 s.validate_adaptive(cfg["search"]["adaptive_validation"])
                 if not s.state.get("adaptive_published"):

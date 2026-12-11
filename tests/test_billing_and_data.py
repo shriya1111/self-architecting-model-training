@@ -568,3 +568,11 @@ def test_cumulative_tracking_against_original_and_baseline(tmp_path):
     assert cu["relative_loss_change_matched_compute"] == pytest.approx(-0.2 / 3.0)
     assert cu["meets_loss_target"] is True and cu["meets_compute_target"] is True   # 25% cheaper and better
     assert cu["inference_flops_vs_original"] == pytest.approx(0.75)
+
+
+def test_timeout_retry_policy():
+    from experiments.progressive_evaluation import Search
+    r = {"status": "failed", "error": "JobFailed: job exceeded its runtime allowance: hit its timeout of 120s"}
+    assert Search.timeout_retryable(r)
+    assert not Search.timeout_retryable({**r, "retried": True})
+    assert not Search.timeout_retryable({"status": "failed", "error": "CUDA error"})
