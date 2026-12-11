@@ -755,6 +755,18 @@ class Search:
                                   "accumulated_changes": len(c.modifications) +
                                   sum(len(a.modifications) for a in chain)}
 
+    def refresh_roles(self) -> None:
+        """Re-score novelty (from each candidate's measured activity) and roles under the current rules."""
+        for c in self.archive.all():
+            if (not c.parent_ids or c.status in ("control", "rejected_t0", "proposed", "training")
+                    or "diagnosis" not in c.evaluations):
+                continue
+            before = (c.evaluations.get("role"), (c.evaluations.get("novelty") or {}).get("novelty_vs_root"))
+            self.record_novelty(c)
+            c.evaluations["role"] = self.role_of(c)
+            if (c.evaluations["role"], c.evaluations["novelty"]["novelty_vs_root"]) != before:
+                self.archive.put(c, "rescored")
+
     def parent_novelty(self, c: Candidate) -> float:
         """Novelty of the parent (computed and stored if missing); the root's is 0."""
         if not c.parent_ids or c.parent_ids[0] == "root":
@@ -1120,6 +1132,7 @@ class Search:
                 self.log(f"no new winner or exploratory parent in {self.cfg.stall_cycles} cycles: search stopped")
                 break
             cycle = self.state["cycle"] + 1
+            self.refresh_roles()
             plans = self.state.setdefault("cycle_plans", {})
             progress = False
             for b in active:
