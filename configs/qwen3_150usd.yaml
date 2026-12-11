@@ -4,6 +4,7 @@
 workdir: runs/qwen3_150usd
 root: {source: qwen, repo: Qwen/Qwen3-0.6B-Base}
 total_budget: 150.0
+publish_reports: true   # push report/ to the branch after every evolution cycle
 
 compute:
   executor: modal

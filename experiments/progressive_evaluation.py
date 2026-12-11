@@ -17,7 +17,9 @@ from typing import Optional
 
 from architect.proposal_validator import Proposal, validate_proposal
 from evolution.archive import Archive, Candidate, PointMetrics, PointPair
+from evolution.diagnosis import diagnose, exploration_summary, lesson_line
 from evolution.lineage import ancestors, lineage_totals, novelty, search_overhead
+from telemetry.collect import compact as compact_telemetry
 from evolution.parent_selection import SelectionWeights, score_parents, select_parent
 from experiments.budget import BudgetError, CostModel, Ledger, consolidation_token_budget
 from model.architecture_spec import ArchitectureSpec
@@ -52,6 +54,8 @@ class SearchConfig:
     noise_offset: int = 0                  # where in the training stream the calibration noise runs read
     replicate_seeds: int = 2               # extra seeds/data windows for every promoted candidate
     efficiency_margin: float = 0.02        # >= 2% fewer inference FLOPs than the parent = efficiency candidate
+    healing_check: bool = True             # extend badly-transplanted but fast-recovering candidates to C
+    bench: bool = True                     # measure inference throughput and peak memory on the GPU
     replicate_window: int = 100_000_000    # token distance between replicate data windows
     storage_free_gib: float = 1024.0       # Modal includes 1 TiB of volume storage per month
     diagnose_lrs: list = field(default_factory=lambda: [5e-5, 2e-5, 1e-5, 3e-6])
@@ -93,6 +97,7 @@ class Search:
         self.eval_overhead_s = eval_overhead_s
         self.deadline: Optional[float] = None   # wall-clock time at which the CLI pauses (jobs keep running)
         self.startup_allowance_s = 180.0          # billed container start-up when reattaching
+        self.on_cycle_end = None                  # callback(cycle) - e.g. publish the reports
         self.rng = random.Random(cfg.seed)
         self.state_path = self.dir / "search_state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
@@ -479,6 +484,8 @@ class Search:
             c.points[p] = PointPair(status="not_reached", reason="rejected at T0" if not r.ok else None)
         self.archive.put(c, "t0")
         if not r.ok:
+            c.evaluations["diagnosis"] = diagnose(c, self.state.get("threshold") or 0.0)
+            self.archive.put(c, "t0_diagnosis")
             self.log(f"{cid} rejected at T0: {r.reason}")
             return None
         return c
@@ -488,7 +495,7 @@ class Search:
         offset = self.lineage_offset(parent.id)
         job = {"job_id": f"{c.id}/T1", "kind": "heal", "parent_ckpt": parent.checkpoint, "proposal": c.proposal,
                "seed": self.cfg.seed, "eval_before": True, "tokens": self.cfg.t1_tokens, "offset": offset,
-               "out_ckpt": str(self.ckpt_dir / c.id), "telemetry": True}
+               "out_ckpt": str(self.ckpt_dir / c.id), "telemetry": True, "bench": self.cfg.bench}
         if c.proposal.get("kind") == "crossover":
             job["other_ckpt"] = self.archive.get(c.parent_ids[1]).checkpoint
         ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
@@ -527,6 +534,9 @@ class Search:
                                   status="measured")
         c.evaluations["current"] = b_eval
         c.evaluations["throughput_tokens_per_s"] = out.get("tokens_per_s")
+        if out.get("bench"):
+            c.evaluations["bench"] = out["bench"]
+            c.evaluations["peak_train_mem_gb"] = out.get("peak_mem_gb")
         c.evaluations["train_flops_per_token"] = out.get("train_flops_per_token")
         self.record_comparisons(c, "B", b_eval, self.cfg.t1_tokens)
         c.status = "trained"
@@ -578,12 +588,20 @@ class Search:
         if c.status == "failed":
             return c
         gb = c.points["B"].gap
+        ga = c.points["A"].gap or 0.0
         eff = self.record_efficiency(c)
         cheaper = eff["flops_vs_parent"] <= 1 - self.cfg.efficiency_margin
         clear_win = gb < -thr and self.retention_ok(c.points["B"])
         efficient = cheaper and gb <= thr and self.retention_ok(c.points["B"])
         plausible = gb < thr and self.retention_ok(c.points["B"]) and promote_best
-        if clear_win or efficient or plausible:
+        # a bad weight transplant that heals fast deserves more tokens before judging the architecture
+        healing = (self.cfg.healing_check and ga > 5 * thr and gb > thr and gb <= 0.5 * ga
+                   and self.ledger.available(self.pot()) > 3 * self.est_cost(self.cfg.t2_tokens, 2))
+        if healing:
+            c.evaluations["healing_check"] = (f"transplant cost {ga:+.4f} at A, recovered to {gb:+.4f} at B: "
+                                              f"extended to C before judging the architecture")
+            self.log(f"{c.id}: healing check (A {ga:+.4f} -> B {gb:+.4f}), extending to C")
+        if clear_win or efficient or plausible or healing:
             c = self.t2(c)
             gc = c.points["C"].gap
             ret_ok = self.retention_ok(c.points["C"])
@@ -591,15 +609,20 @@ class Search:
                 c.evaluations["win_type"] = "loss"
                 c.status, c.status_reason = "promoted", f"beats control by {-gc:.4f} at C (threshold {thr:.4f})"
             elif cheaper and gc <= thr and ret_ok:
-                c.evaluations["win_type"] = "efficiency"
-                c.status, c.status_reason = "promoted", (
-                    f"efficiency: {100 * (1 - eff['flops_vs_parent']):.1f}% fewer FLOPs/token than its parent "
-                    f"with loss within noise of the control (gap {gc:+.4f})")
+                ok, why = self.check_measured_efficiency(c)
+                c.evaluations["efficiency_check"] = why
+                if ok:
+                    c.evaluations["win_type"] = "efficiency"
+                    c.status, c.status_reason = "promoted", (
+                        f"efficiency (preliminary): {100 * (1 - eff['flops_vs_parent']):.1f}% fewer FLOPs/token, "
+                        f"{why}; loss within noise of the control (gap {gc:+.4f}) - within-noise is preliminary "
+                        f"evidence, not proof of equal quality")
             if c.status == "promoted":
                 self.archive.put(c, "promoted")
                 c = self.replicate(c)
             else:
-                c.status, c.status_reason = "rejected", f"gap at C {gc:+.4f} not beyond threshold {thr:.4f}"
+                extra = f"; {c.evaluations['efficiency_check']}" if c.evaluations.get("efficiency_check") else ""
+                c.status, c.status_reason = "rejected", f"gap at C {gc:+.4f} not beyond threshold {thr:.4f}{extra}"
                 self.keep_weights_only(c)
         else:
             c.status = "rejected"
@@ -607,8 +630,41 @@ class Search:
                                else "knowledge retention below tolerance at B")
             c.points["C"] = PointPair(status="not_reached", reason="rejected at T1")
             self.keep_weights_only(c)   # kept for analysis (weights only)
+        c.evaluations["diagnosis"] = diagnose(c, thr)
         self.archive.put(c, "decision")
+        self.log(f"{c.id}: {c.status} - {c.evaluations['diagnosis']['category']}: "
+                 f"{c.evaluations['diagnosis']['explanation']}")
         return c
+
+    def parent_bench(self, parent_id: str) -> Optional[dict]:
+        """Measured throughput/memory of the parent on the same GPU type (cached)."""
+        p = self.archive.get(parent_id)
+        if p.evaluations.get("bench"):
+            return p.evaluations["bench"]
+        if not p.checkpoint:
+            return None
+        out = self.run(self.pot(), {"job_id": f"bench/{parent_id}", "kind": "bench", "ckpt": p.checkpoint},
+                       self.est_cost(0, 1))
+        p.evaluations["bench"] = out["bench"]
+        self.archive.put(p, "bench")
+        return out["bench"]
+
+    def check_measured_efficiency(self, c: Candidate) -> tuple[bool, str]:
+        """A FLOP saving only counts if the GPU actually runs faster and memory doesn't grow."""
+        cb = c.evaluations.get("bench")
+        pb = self.parent_bench(c.parent_ids[0])
+        if not cb or not pb:
+            return False, "no measured benchmark available"
+        speed = cb["tokens_per_s"] / pb["tokens_per_s"]
+        mem = (cb["peak_mem_gb"] / pb["peak_mem_gb"]) if cb.get("peak_mem_gb") and pb.get("peak_mem_gb") else 1.0
+        c.evaluations["measured_efficiency"] = {"inference_speedup": speed, "peak_mem_ratio": mem,
+                                                "candidate": cb, "parent": pb}
+        need = 1 + self.cfg.efficiency_margin / 2
+        if speed < need:
+            return False, f"measured inference speed x{speed:.3f} (needs >= x{need:.3f}): FLOP saving not realised"
+        if mem > 1.02:
+            return False, f"peak memory x{mem:.3f} vs parent"
+        return True, f"measured inference speed x{speed:.3f}, peak memory x{mem:.3f}"
 
     # ------------------------------------------------------- comparisons
     def record_efficiency(self, c: Candidate) -> dict:
@@ -734,14 +790,9 @@ class Search:
         return results
 
     def lessons(self) -> list[str]:
-        out = []
-        for c in self.archive.all():
-            if c.status in ("promoted", "rejected", "failed", "rejected_t0") and c.modifications:
-                ops = ", ".join(m.get("op", "?") for m in c.modifications)
-                gap = c.points["C"].gap if c.points["C"].gap is not None else c.points["B"].gap
-                out.append(f"{c.id} [{ops}] -> {c.status}"
-                           + (f" (gap {gap:+.4f})" if gap is not None else "") + f": {c.status_reason}")
-        return out[-20:]
+        thr = self.state.get("threshold") or 0.0
+        out = [l for l in (lesson_line(c, thr) for c in self.archive.all()) if l]
+        return out[-25:]
 
     def evolve(self):
         """Stage 4: cycles over the active branches until budget/plateau/target."""
@@ -777,6 +828,13 @@ class Search:
                     plan = plans[plan_key] = {"parent": parent.id}
                     self._save_state()
                 context = {"lessons": self.lessons(), "branches": active,
+                           "branch_bests": [self.state["branches"][x]["best"] for x in active],
+                           "exploration_so_far": exploration_summary(self.archive.all()),
+                           "exploration_priority": (
+                               "Most attempts so far changed MLP widths or block counts. Prioritise structural "
+                               "ideas that have been tried least: recurrence (loops), weight sharing, branching, "
+                               "skip connectivity, heterogeneous widths, or a new graph. At least one proposal "
+                               "per call should use one of these."),
                            "max_iterations": self.cfg.max_iterations, "max_param_growth": self.cfg.max_param_growth,
                            "remaining": {"exploration_dollars": round(self.ledger.available("exploration"), 2),
                                          "approx_T1_cost": round(self.est_cost(self.cfg.t1_tokens, 2), 3),
@@ -812,6 +870,8 @@ class Search:
                 self._save_state()
             self.state["cycle"] = cycle  # only a fully finished cycle counts
             self._save_state()
+            if self.on_cycle_end:
+                self.on_cycle_end(cycle)
             if all(s["stale"] >= self.cfg.patience for s in self.state["branches"].values()):
                 self.log("improvements plateaued in every branch")
                 break
@@ -820,7 +880,7 @@ class Search:
         """Journaled, detached architect call: survives pauses and never pays twice."""
         if not hasattr(self.architect, "start"):
             try:
-                props = self.architect.propose(parent, self.archive, parent.evaluations.get("telemetry", {}),
+                props = self.architect.propose(parent, self.archive, compact_telemetry(parent.evaluations.get("telemetry", {})),
                                                context, self.cfg.proposals_per_cycle)
             except BudgetError as e:
                 self.log(f"architect budget exhausted: {e}")
@@ -829,7 +889,7 @@ class Search:
             if "architect_call" not in plan:
                 try:
                     plan["architect_call"] = self.architect.start(
-                        parent, self.archive, parent.evaluations.get("telemetry", {}), context,
+                        parent, self.archive, compact_telemetry(parent.evaluations.get("telemetry", {})), context,
                         self.cfg.proposals_per_cycle, job_id)
                 except BudgetError as e:
                     self.log(f"architect budget exhausted: {e}")

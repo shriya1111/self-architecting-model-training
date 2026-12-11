@@ -31,6 +31,11 @@ def esc(x) -> str:
     return html.escape("" if x is None else str(x))
 
 
+def mdc(x) -> str:
+    """Markdown table cell: plain text, pipes escaped (GitHub renders Markdown, not HTML entities)."""
+    return ("" if x is None else str(x)).replace("|", "\\|").replace("\n", " ")
+
+
 def f4(x) -> str:
     return "—" if x is None else f"{x:+.4f}"
 
@@ -252,6 +257,136 @@ def chart_budget(pots: dict, static=False) -> str:
     return "".join(s)
 
 
+def arch_diagram(spec: ArchitectureSpec, parent: Optional[ArchitectureSpec], title: str, static=False) -> str:
+    """Every block in execution order; bar height = MLP neurons (one axis).
+
+    gray = unchanged, blue = changed, orange = new; aqua arcs above = loops (xN), aqua arcs
+    below = extra inputs (skips / branches), dotted line = shared weights. Attention-only blocks
+    are short hatched stubs (no MLP); a small dot on top marks blocks that have attention.
+    """
+    from model.graph_validator import topo_order
+    order = topo_order(spec)
+    pn = {n.id: n for n in parent.nodes} if parent else {}
+    n = len(order)
+    W = max(680, 60 + n * 22)
+    L, R, T, B = 60, 20, 60, 70
+    H = 330
+    pos = {nid: L + (i + 0.5) * (W - L - R) / n for i, nid in enumerate(order)}
+    colw = min(16, (W - L - R) / n - 4)
+    mlps = [spec.node(x).intermediate_dim or 0 for x in order] + \
+        [m.intermediate_dim or 0 for m in pn.values()]
+    mx = max(mlps + [1]) * 1.1
+    base = H - B
+    Y = lambda v: base - v / mx * (base - T)  # noqa: E731
+    s = [_svg_open(W, H, title, static)]
+    for frac in (0.25, 0.5, 0.75, 1.0):
+        v = mx / 1.1 * frac
+        s.append(f"<line class='ax' x1='{L}' x2='{W - R}' y1='{Y(v):.1f}' y2='{Y(v):.1f}' stroke-width='1'/>")
+        s.append(f"<text class='t2' x='{L - 6}' y='{Y(v) + 4:.1f}' text-anchor='end'>{v:,.0f}</text>")
+    s.append(f"<text class='t' transform='translate(14 {(T + base) / 2}) rotate(-90)' text-anchor='middle'>MLP neurons</text>")
+    for nid in order:
+        node = spec.node(nid)
+        x = pos[nid] - colw / 2
+        new = parent is not None and nid not in pn
+        changed = (not new and parent is not None and
+                   node.model_dump(exclude={"id"}) != pn[nid].model_dump(exclude={"id"}))
+        cls = "s2" if new else ("s1" if changed else "track")
+        m = node.intermediate_dim or 0
+        tip = (f"{nid}: {node.type}, hidden {node.hidden_dim}" + (f", MLP {m}" if m else ", no MLP")
+               + (f", heads {node.num_heads}/{node.num_kv_heads}" if node.num_heads else "")
+               + (" (new)" if new else "") + (f" (changed: was MLP {pn[nid].intermediate_dim}, hidden "
+                                               f"{pn[nid].hidden_dim})" if changed else ""))
+        hgt = max(base - Y(m), 3) if m else 6
+        s.append(f"<rect class='{cls}' data-tip='{esc(tip)}' x='{x:.1f}' y='{base - hgt:.1f}' width='{colw:.1f}' "
+                 f"height='{hgt:.1f}' rx='2'><title>{esc(tip)}</title></rect>")
+        if node.has_attention:
+            s.append(f"<circle class='{cls if cls != 'track' else 's1'}' cx='{pos[nid]:.1f}' cy='{base - hgt - 6:.1f}' "
+                     f"r='2.5' fill-opacity='{1 if cls != 'track' else 0.35}'/>")
+        if new or changed:
+            lab = nid.replace("block_", "b") + (f" h{node.hidden_dim}" if node.hidden_dim != spec.embedding.dim else "")
+            s.append(f"<text class='t2' x='{pos[nid]:.1f}' y='{base - hgt - 12:.1f}' text-anchor='middle'>{esc(lab)}</text>")
+    for k, nid in enumerate(order):
+        if k % max(1, n // 10) == 0 or k == n - 1:
+            s.append(f"<text class='t2' x='{pos[nid]:.1f}' y='{base + 14}' text-anchor='middle'>{k}</text>")
+    s.append(f"<text class='t2' x='{(L + W - R) / 2}' y='{base + 28}' text-anchor='middle'>block position (execution order)</text>")
+    for r in spec.recurrence:
+        x0, x1 = pos[r.blocks[0]] - colw / 2, pos[r.blocks[-1]] + colw / 2
+        s.append(f"<path class='s3' style='fill:none' stroke-width='2' d='M{x0:.1f},{T - 6} Q{(x0 + x1) / 2:.1f},{T - 34} {x1:.1f},{T - 6}'/>")
+        s.append(f"<text class='t2' x='{(x0 + x1) / 2:.1f}' y='{T - 24}' text-anchor='middle'>loop x{r.iterations}"
+                 f"{'' if r.share_weights else ' (separate weights)'}</text>")
+    for c in spec.connections:
+        for src in c.from_[1:]:
+            if src == "embedding" or src not in pos:
+                continue
+            x0, x1 = pos[src], pos[c.to]
+            s.append(f"<path class='s3' style='fill:none' stroke-width='1.5' stroke-dasharray='4 3' "
+                     f"d='M{x0:.1f},{base + 34} Q{(x0 + x1) / 2:.1f},{base + 58} {x1:.1f},{base + 34}'>"
+                     f"<title>{esc(src)} also feeds {esc(c.to)} ({c.merge} merge)</title></path>")
+    for node in spec.nodes:
+        if node.share_with and node.share_with in pos:
+            s.append(f"<line class='s3' x1='{pos[node.id]:.1f}' x2='{pos[node.share_with]:.1f}' y1='{base + 40}' "
+                     f"y2='{base + 40}' stroke-width='1.5' stroke-dasharray='1 3'><title>{esc(node.id)} shares weights "
+                     f"with {esc(node.share_with)}</title></line>")
+    lx = L
+    for cls, lab in (("track", "unchanged"), ("s1", "changed"), ("s2", "new")):
+        s.append(f"<rect class='{cls}' x='{lx}' y='{H - 16}' width='10' height='10' rx='2'/>"
+                 f"<text class='t2' x='{lx + 14}' y='{H - 7}'>{lab}</text>")
+        lx += 90
+    s.append(f"<path class='s3' style='fill:none' stroke-width='2' d='M{lx},{H - 8} q8,-8 16,0'/>"
+             f"<text class='t2' x='{lx + 20}' y='{H - 7}'>loop / extra input</text>")
+    s.append("</svg>")
+    return "".join(s)
+
+
+def chart_structure_timeline(archive: Archive, metric: str, label: str, static=False) -> str:
+    """One dot per candidate (creation order): blocks, MLP neurons or parameters vs the original."""
+    root = archive.get("root")
+    rs = ArchitectureSpec.from_dict(root.spec)
+    pts = []
+    for c in archive.all():
+        if not c.parent_ids or c.status == "control":
+            continue
+        sp = ArchitectureSpec.from_dict(c.spec)
+        if metric == "blocks":
+            v, base_v = len(sp.nodes), len(rs.nodes)
+        elif metric == "neurons":
+            v, base_v = sum(n.intermediate_dim or 0 for n in sp.nodes), sum(n.intermediate_dim or 0 for n in rs.nodes)
+        else:
+            v, base_v = (c.params or 0) / 1e6, (root.params or 0) / 1e6
+        pts.append((c, v, base_v))
+    if not pts:
+        return ""
+    W, H, L, R, T, B = 680, 220, 80, 20, 20, 46
+    vals = [v for _, v, _ in pts] + [pts[0][2]]
+    lo, hi = min(vals), max(vals)
+    pad = (hi - lo) * 0.2 or max(abs(hi) * 0.02, 1)
+    lo, hi = lo - pad, hi + pad
+    X = lambda i: L + (i + 0.5) * (W - L - R) / len(pts)  # noqa: E731
+    Y = lambda v: T + (hi - v) / (hi - lo) * (H - T - B)  # noqa: E731
+    base_v = pts[0][2]
+    s = [_svg_open(W, H, label, static)]
+    for k in range(4):
+        v = lo + (k + 0.5) * (hi - lo) / 4
+        s.append(f"<line class='ax' x1='{L}' x2='{W - R}' y1='{Y(v):.1f}' y2='{Y(v):.1f}' stroke-width='1'/>")
+        s.append(f"<text class='t2' x='{L - 6}' y='{Y(v) + 4:.1f}' text-anchor='end'>{v:,.1f}</text>")
+    s.append(f"<line class='ax' x1='{L}' x2='{W - R}' y1='{Y(base_v):.1f}' y2='{Y(base_v):.1f}' stroke-width='1.5' stroke-dasharray='5 4'/>")
+    s.append(f"<text class='t2' x='{W - R - 4}' y='{Y(base_v) - 5:.1f}' text-anchor='end'>original {base_v:,.1f}</text>")
+    for i, (c, v, _) in enumerate(pts):
+        trained = c.status not in ("rejected_t0", "proposed")
+        look = "class='s1 ring' stroke-width='2'" if trained else "class='s2' fill-opacity='0' stroke-width='2'"
+        tip = f"{c.id}: {label} {v:,.1f} ({v - base_v:+,.1f} vs original) - {c.status}"
+        s.append(f"<circle {look} data-tip='{esc(tip)}' cx='{X(i):.1f}' cy='{Y(v):.1f}' r='5'><title>{esc(tip)}</title></circle>")
+        if len(pts) <= 16 or i % 2 == 0:
+            s.append(f"<text class='t2' x='{X(i):.1f}' y='{H - B + 16}' text-anchor='middle'>{esc(c.id.replace('cand_', ''))}</text>")
+    s.append(f"<text class='t' transform='translate(14 {(T + H - B) / 2}) rotate(-90)' text-anchor='middle'>{esc(label)}</text>")
+    s.append(f"<circle class='s1' cx='{L + 6}' cy='{H - 12}' r='5'/><text class='t2' x='{L + 16}' y='{H - 8}'>trained</text>")
+    s.append(f"<circle class='s2' cx='{L + 86}' cy='{H - 12}' r='5' fill-opacity='0' stroke-width='2'/>"
+             f"<text class='t2' x='{L + 96}' y='{H - 8}'>rejected before training</text>")
+    s.append(f"<text class='t2' x='{W - R}' y='{H - 8}' text-anchor='end'>candidate number (creation order)</text>")
+    s.append("</svg>")
+    return "".join(s)
+
+
 # ---------------------------------------------------------------------------
 # assembly
 # ---------------------------------------------------------------------------
@@ -301,11 +436,25 @@ def candidate_card(archive: Archive, c: Candidate, md: bool = False) -> str:
         cmg = (cm.get(p) or {}).get("gap_val_loss")
         vro = (vr.get(p) or {}).get("val_loss")
         loss_rows.append((name, cand, ctl, c.points[p].gap, cmg, vro, c.points[p].status))
+    diag = ev.get("diagnosis") or {}
+    if diag:
+        rows.append(("Why", f"{diag.get('category')} ({diag.get('stage')}): {diag.get('explanation')}"))
+    me = ev.get("measured_efficiency")
+    if me:
+        rows.append(("Measured on GPU", f"inference x{me['inference_speedup']:.3f} speed, "
+                                        f"x{me['peak_mem_ratio']:.3f} peak memory vs parent"))
+    elif ev.get("bench"):
+        b = ev["bench"]
+        mem = f"{b['peak_mem_gb']:.1f} GB peak" if b.get("peak_mem_gb") else "peak memory n/a (CPU run)"
+        rows.append(("Measured on GPU", f"{b['tokens_per_s']:,.0f} inference tokens/s, {mem}"))
+    if ev.get("healing_check"):
+        rows.append(("Healing check", ev["healing_check"]))
     if md:
-        out = [f"#### {c.id}", "", "**Changes the architect made:**", ""]
+        out = [f"#### {c.id}", "", f"![architecture of {c.id}](charts/arch_{c.id}.svg)", "",
+               "**Changes the architect made:**", ""]
         out += [f"- {describe_op(m)}" for m in c.modifications]
         out += ["", "**Exact structural difference from the parent:**", ""] + [f"- {d}" for d in diff]
-        out += ["", "| | |", "|---|---|"] + [f"| {a} | {esc(b)} |" for a, b in rows]
+        out += ["", "| | |", "|---|---|"] + [f"| {a} | {mdc(b)} |" for a, b in rows]
         out += ["", "| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |",
                 "|---|---|---|---|---|---|"]
         for name, cand, ctl, g, cmg, vro, st in loss_rows:
@@ -317,8 +466,10 @@ def candidate_card(archive: Archive, c: Candidate, md: bool = False) -> str:
             out.append(f"\nSeed gaps at C: {', '.join(f4(g) for g in ev['seed_gaps_C'])} — "
                        f"{'validated' if ev.get('validated') else 'not validated'}")
         return "\n".join(out) + "\n"
+    diagram = arch_diagram(ArchitectureSpec.from_dict(c.spec), ArchitectureSpec.from_dict(parent.spec),
+                           f"Architecture of {c.id}")
     h = [f"<div class='card' id='{esc(c.id)}'><h3>{esc(c.id)} <span class='muted'>{esc(c.status)}</span></h3>",
-         "<p><b>Changes the architect made</b></p><ul>"]
+         diagram, "<p><b>Changes the architect made</b></p><ul>"]
     h += [f"<li>{esc(describe_op(m))}</li>" for m in c.modifications]
     h += ["</ul><p><b>Exact structural difference from the parent</b></p><ul>"]
     h += [f"<li><code>{esc(d)}</code></li>" for d in diff]
@@ -352,6 +503,11 @@ def actions(archive: Archive, log: list[dict]) -> list[dict]:
 def outcome_text(c: Optional[Candidate]) -> str:
     if c is None:
         return "not recorded (no matching candidate)"
+    d = c.evaluations.get("diagnosis")
+    if d and c.status not in ("training", "trained", "proposed"):
+        g, p = latest_gap(c)
+        tail = f"; latest gap {g:+.4f} at {p}" if g is not None else ""
+        return f"{c.id}: {c.status}{tail} — {d['category']} ({d.get('stage')}): {d['explanation']}"
     if c.status == "rejected_t0":
         return f"{c.id}: rejected by the free pre-check — {c.status_reason}"
     g, p = latest_gap(c)
@@ -368,7 +524,17 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
     log = load_architect_log(wd / "architect_log.jsonl")
     acts = actions(archive, log)
     charts = {"efficiency": chart_efficiency(rows, thr, True), "gaps": chart_gaps(rows, thr, True),
+              "blocks": chart_structure_timeline(archive, "blocks", "number of blocks (layers)", True),
+              "neurons": chart_structure_timeline(archive, "neurons", "total MLP neurons", True),
+              "params": chart_structure_timeline(archive, "params", "parameters (millions)", True),
               "budget": chart_budget(budget["pots"], True)}
+    root = archive.get("root")
+    charts["arch_root"] = arch_diagram(ArchitectureSpec.from_dict(root.spec), None, "Original Qwen3-0.6B", True)
+    for c in archive.all():
+        if c.parent_ids and c.status not in ("control", "rejected_t0", "proposed"):
+            charts[f"arch_{c.id}"] = arch_diagram(ArchitectureSpec.from_dict(c.spec),
+                                                  ArchitectureSpec.from_dict(archive.get(c.parent_ids[0]).spec),
+                                                  f"Architecture of {c.id}", True)
     for k, v in charts.items():
         if v:
             (out / "charts" / f"{k}.svg").write_text(v)
@@ -380,13 +546,16 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
           f"Screening threshold {thr:.4f}; gap = candidate loss − control loss (negative is better).", "",
           f"Spent ${budget['spent']:.2f} of ${budget['total_budget']:.0f}.", ""]
     for k, title in (("efficiency", "Quality versus compute"), ("gaps", "Gap to the control, per candidate"),
+                     ("blocks", "Number of blocks (layers) per candidate"),
+                     ("neurons", "Total MLP neurons per candidate"), ("params", "Parameters per candidate"),
+                     ("arch_root", "The original architecture (bar height = MLP neurons per block)"),
                      ("budget", "Budget by pot")):
         if charts[k]:
             md += [f"## {title}", "", f"![{title}](charts/{k}.svg)", ""]
     md += ["## Candidates", "", "| Candidate | Changes | FLOPs vs parent | Gap B | Gap C | Status |",
            "|---|---|---|---|---|---|"]
     for r in rows:
-        md.append(f"| {r['id']} | {esc(r['changes'])} | {r['flops_pct']:.1f}% | {f4(r['gap_B'])} | "
+        md.append(f"| {r['id']} | {mdc(r['changes'])} | {r['flops_pct']:.1f}% | {f4(r['gap_B'])} | "
                   f"{f4(r['gap_C'])} | {r['status']} |")
     md += ["", "## Architect calls", ""]
     if not acts:
@@ -394,7 +563,7 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
     for a in acts:
         md += [f"### Call {a['n']} — parent {a['parent']} (${a['cost']:.3f}, {a['seconds'] or 0:.0f} s)", ""]
         if a["observations"]:
-            md += [f"**Observations:** {esc(a['observations'])}", ""]
+            md += [f"**Observations:** {a['observations']}", ""]
         for j, pr in enumerate(a["proposals"], 1):
             p = pr["proposal"]
             md.append(f"**Proposal {j}** ({p.get('kind')})")
@@ -402,10 +571,10 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
             for key, label in (("reasoning", "Reasoning"), ("expected_benefit", "Expected benefit"),
                                ("risks", "Risks"), ("estimated_compute", "Estimated compute")):
                 if p.get(key):
-                    md.append(f"- *{label}:* {esc(p[key])}")
+                    md.append(f"- *{label}:* {p[key]}")
             if p.get("predicted_val_loss_delta") is not None:
                 md.append(f"- *Predicted gap at B:* {p['predicted_val_loss_delta']:+.4f}")
-            md += [f"- **Outcome:** {esc(outcome_text(pr['candidate']))}", ""]
+            md += [f"- **Outcome:** {outcome_text(pr['candidate'])}", ""]
     md += ["## Candidate details", ""] + [candidate_card(archive, c, md=True) for c in trained]
     (out / "architect_actions.md").write_text("\n".join(md))
 
@@ -413,6 +582,10 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
     css_vars = lambda i: (f"--s1:{S1[i]};--s2:{S2[i]};--s3:{S3[i]};--text:{TEXT[i]};--text2:{TEXT2[i]};"  # noqa: E731
                           f"--grid:{GRID[i]};--surf:{SURF[i]};--band:{BAND[i]};")
     live = {"efficiency": chart_efficiency(rows, thr), "gaps": chart_gaps(rows, thr),
+            "blocks": chart_structure_timeline(archive, "blocks", "number of blocks (layers)"),
+            "neurons": chart_structure_timeline(archive, "neurons", "total MLP neurons"),
+            "params": chart_structure_timeline(archive, "params", "parameters (millions)"),
+            "arch_root": arch_diagram(ArchitectureSpec.from_dict(root.spec), None, "Original Qwen3-0.6B"),
             "budget": chart_budget(budget["pots"])}
     cards = "".join(candidate_card(archive, c) for c in trained)
     act_html = []
@@ -455,6 +628,12 @@ svg [data-tip]{{cursor:default}} svg{{max-width:100%;height:auto}}
 (negative is better). Spent ${budget['spent']:.2f} of ${budget['total_budget']:.0f}.</p>
 <h2>Quality versus compute</h2>{live['efficiency'] or '<p class=muted>No trained candidates yet.</p>'}
 <h2>Gap to the control, per candidate</h2>{live['gaps'] or ''}
+<h2>How the structure changed</h2>
+<p class='muted'>One dot per candidate, in creation order; dashed line = the original model.</p>
+{live['blocks'] or ''}{live['neurons'] or ''}{live['params'] or ''}
+<h2>The original architecture</h2>
+<p class='muted'>Bar height = MLP neurons per block; dot = the block has attention. Each candidate card below shows
+its own diagram with changed blocks in blue and new blocks in orange.</p>{live['arch_root']}
 <h2>Candidates</h2><table><tr><th>Candidate</th><th>Changes</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Status</th></tr>{table}</table>
 <h2>Budget by pot</h2>{live['budget']}
 <h2>Architect calls</h2>{''.join(act_html) or '<p class=muted>No architect calls yet.</p>'}

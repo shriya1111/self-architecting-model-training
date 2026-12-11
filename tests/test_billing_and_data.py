@@ -29,9 +29,14 @@ class FakeExecutor:
                     "save_seconds": 5, "metrics": m, "peak_mem_gb": 20, "ckpt_bytes": 7e9}
         if job["kind"] == "evaluate":
             return {**base, "metrics": m}
+        if job["kind"] == "bench":
+            return {**base, "bench": {"tokens_per_s": 1000.0, "peak_mem_gb": 10.0}}
         hs = job.get("eval_at") or [job["tokens"]]
-        return {**base, "evals": {str(h): dict(m) for h in hs}, "trained_tokens": job["tokens"],
-                "train_flops": 1.0}
+        out = {**base, "evals": {str(h): dict(m) for h in hs}, "trained_tokens": job["tokens"],
+               "train_flops": 1.0}
+        if job.get("bench"):
+            out["bench"] = {"tokens_per_s": getattr(self, "cand_tps", 1000.0), "peak_mem_gb": 10.0}
+        return out
 
     # detached interface: submit returns a call id, poll returns None while "running"
     def submit(self, job):
@@ -354,6 +359,7 @@ def test_efficiency_candidate_promoted_and_validated(tmp_path):
 
     ex = EqualFake({"L40S": 1, "H100": 1})
     ex.flops = estimate(tiny_spec(), 1024).flops_per_token_fwd
+    ex.cand_tps = 1100.0           # measured 10% faster than the parent
     s = make_search(tmp_path, ex)
     root = s.archive.get("root")
     root.params = 10**9
@@ -366,7 +372,14 @@ def test_efficiency_candidate_promoted_and_validated(tmp_path):
     c = s.evaluate_candidate(s.t0(p, None, 1), promote_best=False)
     assert c.status == "promoted" and c.evaluations["win_type"] == "efficiency"
     assert c.evaluations["efficiency"]["flops_vs_parent"] == pytest.approx(0.9)
-    assert c.evaluations["validated"] is True
+    assert c.evaluations["measured_efficiency"]["inference_speedup"] == pytest.approx(1.1)
+    assert c.evaluations["validated"] is True and "preliminary" in c.status_reason
+    assert c.evaluations["diagnosis"]["category"] == "efficiency"
+    # same FLOP saving, but the GPU is not actually faster: not an efficiency win
+    ex.cand_tps = 1000.0
+    p2 = Proposal(kind="modify", parent="root", ops=[{"op": "set_mlp_width", "node": "block_2", "width": 64}])
+    c2 = s.evaluate_candidate(s.t0(p2, None, 1), promote_best=False)
+    assert c2.status == "rejected" and "not realised" in c2.status_reason
 
 
 def test_reconcile_estimate_and_ledger_adjust(tmp_path):
@@ -414,3 +427,38 @@ def test_evolution_report_renders(tmp_path):
     md = (tmp_path / "report" / "architect_actions.md").read_text()
     assert "block 13 is underused" in md and "add a parallel mlp branch br" in md and "because" in md
     assert out["architect_calls"] == 1 and (tmp_path / "report" / "evolution_report.html").exists()
+
+
+def test_diagnosis_separates_transplant_healing_and_architecture():
+    from evolution.archive import PointMetrics, PointPair
+    from evolution.diagnosis import diagnose
+    thr = 0.004
+
+    def cand(a, b, c=None, status="rejected"):
+        x = Candidate(id="x", parent_ids=["root"], spec=tiny_spec().to_dict(), fingerprint="f", status=status)
+        for p, g in (("A", a), ("B", b), ("C", c)):
+            if g is not None:
+                x.points[p] = PointPair(candidate=PointMetrics(val_loss=3 + g), control=PointMetrics(val_loss=3.0),
+                                        status="measured")
+        return x
+    assert diagnose(cand(0.10, 0.04, 0.003), thr)["category"] == "transplant_damage"     # healed
+    assert diagnose(cand(0.10, 0.04, 0.02), thr)["category"] == "healing_incomplete"     # still closing
+    assert diagnose(cand(0.10, 0.04, 0.039), thr)["category"] == "architecture_worse"    # stalled
+    assert diagnose(cand(0.0, 0.0002, 0.0001), thr)["category"] == "no_effect"
+    assert diagnose(cand(0.0, 0.01, 0.02), thr)["category"] == "architecture_worse"
+    t0 = Candidate(id="y", parent_ids=["root"], spec=tiny_spec().to_dict(), fingerprint="f", status="rejected_t0",
+                   status_reason="OpError: bad field")
+    assert diagnose(t0, thr)["category"] == "invalid_spec"
+
+
+def test_schema_constrains_ops_and_block_ids():
+    from architect.schema import proposal_schema
+    sch = proposal_schema(tiny_spec(), "root", 2, ["cand_1"])
+    item = sch["properties"]["proposals"]["items"]
+    ops = item["properties"]["ops"]["items"]["anyOf"]
+    by_name = {o["properties"]["op"]["const"]: o for o in ops}
+    assert by_name["add_parallel_branch"]["properties"]["type"]["enum"] == ["transformer", "attention", "mlp"]
+    assert "block_3" in by_name["add_skip"]["properties"]["dst"]["enum"]
+    assert "embedding" in by_name["add_skip"]["properties"]["src"]["enum"]
+    assert by_name["add_loop"]["properties"]["iterations"]["maximum"] == 4
+    assert all(o["additionalProperties"] is False for o in ops)

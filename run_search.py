@@ -110,6 +110,40 @@ def build(cfg_path: str):
     return cfg, search
 
 
+def publish_reports(cfg: dict, s: Search, label: str) -> dict:
+    """Regenerate the reports, copy them into report/ and push them to the current branch.
+
+    Runs on the machine that drives Modal (it has the repository's git credentials).
+    Failures are logged, never fatal: the search continues and the next publish retries."""
+    import shutil
+    import subprocess
+    out = report(s)
+    if not cfg.get("publish_reports"):
+        return out
+    src, dst = s.dir / "report", Path("report")
+    (dst / "charts").mkdir(parents=True, exist_ok=True)
+    for f in ("evolution_report.html", "architect_actions.md"):
+        shutil.copy(src / f, dst / f)
+    for f in (src / "charts").glob("*.svg"):
+        shutil.copy(f, dst / "charts" / f.name)
+    msg = (f"Reports: {label}\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n"
+           "Claude-Session: https://claude.ai/code/session_0131zGtxn3pp95D4TRwK3622")
+    try:
+        subprocess.run(["git", "add", "report"], check=True, capture_output=True, text=True)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
+            s.log(f"reports unchanged ({label}); nothing to push")
+            return out
+        subprocess.run(["git", "commit", "-q", "-m", msg], check=True, capture_output=True, text=True)
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        r = subprocess.run(["git", "push", "origin", branch], capture_output=True, text=True, timeout=120)
+        s.log(f"reports pushed ({label})" if r.returncode == 0 else
+              f"reports committed locally but push failed ({label}): {r.stderr.strip()[:200]}")
+    except Exception as e:  # noqa: BLE001
+        s.log(f"publishing reports failed ({label}): {e}")
+    return out
+
+
 def reconcile(cfg: dict, s: Search, apply: bool = False) -> dict:
     """Compare the ledger with Modal's bill; optionally correct unreconciled architect calls."""
     from experiments.reconcile import estimate_architect_call, fetch_billing, summarize
@@ -328,10 +362,17 @@ def _run_stages(args, cfg, s):
                              | {"noise": s.state["noise"], "threshold": s.state["threshold"]}, indent=1, default=str))
         elif st == "explore":
             prepare_architect(cfg, s)
-            s.initial_experiments()
+            s.on_cycle_end = lambda cycle: publish_reports(cfg, s, f"after evolution cycle {cycle}")
+            if not s.state.get("initial_published"):
+                s.initial_experiments()
+                publish_reports(cfg, s, "after the four starting experiments")
+                s.state["initial_published"] = True
+                s._save_state()
+            else:
+                s.initial_experiments()
             s.evolve()
             s.log("exploration stage finished; stopping here as approved (confirmation not started)")
-            print(json.dumps(report(s), indent=1))
+            print(json.dumps(publish_reports(cfg, s, "exploration finished"), indent=1))
         elif st == "confirm":
             s.confirm()
         elif st == "freeze":

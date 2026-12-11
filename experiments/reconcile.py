@@ -18,11 +18,22 @@ from typing import Optional
 APP_NAME = "evolving-neural-architecture"
 
 
-def fetch_billing(start: str, modal_bin: str = "modal") -> list[dict]:
-    """Hourly, per-resource cost rows for the workspace (requires a working Modal login)."""
+def fetch_billing(start: str, modal_bin: Optional[str] = None) -> list[dict]:
+    """Hourly, per-resource cost rows for the workspace (requires a working Modal login).
+
+    Modal returns timezone-naive timestamps in UTC; they are made explicit here."""
+    import os
+    import shutil
+    import sys
+    modal_bin = modal_bin or shutil.which("modal") or os.path.join(os.path.dirname(sys.executable), "modal")
     out = subprocess.run([modal_bin, "billing", "report", "--start", start, "--resolution", "h",
                           "--show-resources", "--json"], capture_output=True, text=True, check=True)
-    return json.loads(out.stdout)
+    rows = json.loads(out.stdout)
+    for r in rows:
+        ts = r.get("interval_start", "")
+        if ts and not ts.endswith("Z") and "+" not in ts[10:] and "-" not in ts[10:]:
+            r["interval_start"] = ts + "+00:00"
+    return rows
 
 
 def summarize(rows: list[dict], app: str = APP_NAME) -> dict:

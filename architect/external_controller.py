@@ -145,7 +145,7 @@ class ModalArchitect:
     def __init__(self, ledger: Optional[Ledger] = None, model: str = DEFAULT_MODEL, gpu: str = "L40S",
                  gpu_per_hour: float = 1.95, max_cost_per_call: float = 0.30, temperature: float = 0.7,
                  max_tokens: int = 4096, backend: Optional[Callable] = None, idle_billing_s: float = 10.0,
-                 log_path: Optional[str] = None):
+                 log_path: Optional[str] = None, structured: bool = True):
         self.ledger, self.model, self.gpu = ledger, model, gpu
         self.gpu_per_hour, self.max_cost_per_call = gpu_per_hour, max_cost_per_call
         self.temperature, self.max_tokens = temperature, max_tokens
@@ -153,6 +153,7 @@ class ModalArchitect:
         # the container stays warm after a call (scaledown window) and that idle time is billed
         self.idle_billing_s = idle_billing_s if backend is None else 0.0
         self.log_path = log_path
+        self.structured = structured   # schema-constrained decoding of proposals
         self.log: list[dict] = []
 
     def build_messages(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int):
@@ -194,6 +195,13 @@ class ModalArchitect:
         handle = {"job_id": job_id, "parent": parent.id, "reservation": res.id if res else None,
                   "started": time.time(), "context": context}
         messages = self.build_messages(parent, archive, telemetry, context, n)
+        schema = None
+        if self.structured:
+            from .schema import proposal_schema
+            others = [b for b in context.get("branch_bests", []) if b != parent.id]
+            schema = proposal_schema(ArchitectureSpec.from_dict(parent.spec), parent.id, n, others,
+                                     context.get("max_iterations", 4))
+        handle["structured"] = schema is not None
         try:
             if self.backend is not None:
                 handle["text"] = self.backend(messages, self.temperature, self.max_tokens)
@@ -201,7 +209,7 @@ class ModalArchitect:
                 from modal_app import architect_spawn
                 handle["call_id"] = architect_spawn(messages, model=self.model, gpu=self.gpu,
                                                     temperature=self.temperature, max_tokens=self.max_tokens,
-                                                    timeout=self.max_runtime_s, job_id=job_id)
+                                                    timeout=self.max_runtime_s, job_id=job_id, json_schema=schema)
         except Exception:
             if res is not None:
                 c = self._cost(time.time() - handle["started"])

@@ -59,6 +59,14 @@ def collect(model: GraphModel, data: TokenStream, n_batches: int = 2, batch_size
         if s["neuron_mean_abs"]:
             a = torch.stack(s["neuron_mean_abs"]).mean(0)
             r["neuron_utilisation"] = float((a > 0.05 * a.max()).float().mean())
+            owner = model.spec.node(nid).share_with or nid
+            down = model.blocks[owner].mlp.down_proj.weight.detach().float().norm(dim=0).cpu()
+            imp = a.cpu() * down                      # activation magnitude x output weight norm
+            srt = imp.sort(descending=True).values
+            k = max(1, int(0.2 * len(srt)))
+            r["importance_top20_share"] = float(srt[:k].sum() / srt.sum().clamp_min(1e-12))
+            r["near_dead_frac"] = float((imp < 0.01 * imp.mean()).float().mean())
+            r["mlp_neurons"] = int(len(imp))
             r["act_std"] = sum(s["act_std"]) / len(s["act_std"])
             r["act_frac_near_zero"] = sum(s["act_frac_near_zero"]) / len(s["act_frac_near_zero"])
         if s["iter_change"]:
@@ -89,3 +97,24 @@ def collect(model: GraphModel, data: TokenStream, n_batches: int = 2, batch_size
     report["flops_per_token_fwd"] = est.flops_per_token_fwd
     report["effective_depth"] = est.effective_depth
     return report
+
+
+def compact(report: dict, max_blocks: int = 64) -> dict:
+    """Short per-block table for the architect's prompt (keeps tokens and cost down)."""
+    rows = []
+    for nid, b in list((report or {}).get("blocks", {}).items())[:max_blocks]:
+        bits = [nid]
+        for key, lab in (("attn_contribution", "attn"), ("mlp_contribution", "mlp"),
+                         ("neuron_utilisation", "util"), ("importance_top20_share", "top20%"),
+                         ("near_dead_frac", "dead"), ("grad_norm", "grad"), ("iteration_change", "loopchg")):
+            if b.get(key) is not None:
+                v = b[key]
+                bits.append(f"{lab}={v:.3g}")
+        rows.append(" ".join(bits))
+    return {"legend": "attn/mlp = residual contribution relative to the stream norm; util = share of MLP neurons "
+                      "with mean |activation| above 5% of the max; top20% = share of neuron importance "
+                      "(activation x output-weight norm) held by the top 20% of neurons; dead = share of neurons "
+                      "below 1% of mean importance; grad = gradient norm of the block's parameters; "
+                      "loopchg = relative change of the stream per extra loop iteration",
+            "blocks": rows, "loops": (report or {}).get("loops", []),
+            "params": (report or {}).get("params"), "flops_per_token_fwd": (report or {}).get("flops_per_token_fwd")}

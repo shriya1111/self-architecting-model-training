@@ -138,15 +138,32 @@ class ArchitectLLM:
 
     @modal.method()
     def generate(self, messages: list[dict], temperature: float = 0.7, max_tokens: int = 4096,
-                 job_id: str = "") -> dict:
+                 job_id: str = "", json_schema: dict | None = None) -> dict:
         import json
         import os
         from vllm import SamplingParams
         t0 = time.time()
-        out = self.llm.chat(messages, SamplingParams(temperature=temperature, max_tokens=max_tokens),
-                            chat_template_kwargs={"enable_thinking": False}, use_tqdm=False)
+        constrained = False
+        params = SamplingParams(temperature=temperature, max_tokens=max_tokens)
+        if json_schema:
+            try:  # schema-constrained decoding: the output must match the proposal schema
+                from vllm.sampling_params import StructuredOutputsParams
+                params = SamplingParams(temperature=temperature, max_tokens=max_tokens,
+                                        structured_outputs=StructuredOutputsParams(json=json_schema))
+                constrained = True
+            except Exception as e:  # noqa: BLE001
+                print(f"structured outputs unavailable, generating unconstrained: {e}")
+        try:
+            out = self.llm.chat(messages, params, chat_template_kwargs={"enable_thinking": False}, use_tqdm=False)
+        except Exception as e:  # noqa: BLE001 - e.g. a schema feature the grammar backend rejects
+            if not constrained:
+                raise
+            print(f"constrained generation failed ({e}); retrying unconstrained")
+            constrained = False
+            out = self.llm.chat(messages, SamplingParams(temperature=temperature, max_tokens=max_tokens),
+                                chat_template_kwargs={"enable_thinking": False}, use_tqdm=False)
         o = out[0]
-        result = {"job_id": job_id, "model": self.model, "text": o.outputs[0].text,
+        result = {"job_id": job_id, "model": self.model, "text": o.outputs[0].text, "constrained": constrained,
                   "seconds": time.time() - t0, "finished": time.time(),
                   "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids)}
         if job_id:
@@ -159,13 +176,14 @@ class ArchitectLLM:
 
 
 def architect_spawn(messages: list[dict], model: str, gpu: str = "L40S", temperature: float = 0.7,
-                    max_tokens: int = 4096, timeout: int = 450, job_id: str = "") -> str:
+                    max_tokens: int = 4096, timeout: int = 450, job_id: str = "",
+                    json_schema: dict | None = None) -> str:
     """Launch one architect call detached on the deployed app; returns its call id.
 
     The container stops at `timeout` (the call's budget cap) and 10 s after the call."""
     deploy()
     cls = modal.Cls.from_name(APP_NAME, "ArchitectLLM").with_options(gpu=gpu, timeout=max(120, timeout))
-    return cls(model=model).generate.spawn(messages, temperature, max_tokens, job_id).object_id
+    return cls(model=model).generate.spawn(messages, temperature, max_tokens, job_id, json_schema).object_id
 
 
 def architect_poll(call_id: str, timeout: float = 30.0, job_id: str = ""):

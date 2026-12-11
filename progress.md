@@ -14,9 +14,9 @@ What has been done on the self-evolving architecture project, step by step, with
 | Diagnosis: learning-rate sweep and noise at the new rate | $0.6427 |
 | Architect weights download (CPU, 27.5 GiB) | $0.0300 |
 | Exploration: 4 starting experiments and their controls | $1.8290 |
-| Interrupted architect call (settled at its full $0.40 cap; reconciliation pending) | $0.4000 |
+| Interrupted architect call (reconciled with Modal's bill: was $0.40) | $0.0277 |
 | Architect calls 1–3 (evolution cycle 1) | $0.2980 |
-| **Total** | **$3.870 of $150** |
+| **Total** | **$3.498 of $150** (Modal's own bill: $3.79 incl. cand_009 running) |
 
 By cost type: GPU $0.419, CPU $0.104, RAM $0.119, failed runs $0.030. Storage on the volume: 5.0 GB of data. It is tracked but not charged, because the storage price isn't set.
 
@@ -254,11 +254,40 @@ There were three calls on Qwen3-14B (190 s, 100 s and 100 s of wall time), each 
   - every architect call, with its observations, reasoning, exact changes, the pre-check verdict and the training outcome
   - a detail card per candidate, with its exact structural difference from its parent
 
-## 18. Next
+## 18. Billing reconciled
 
-- The MacBook disconnected from this session at 23:09 UTC. cand_009's training keeps running on Modal and will be picked up on resume.
-- Once it's back:
-  1. apply this round's code
-  2. reconcile the $0.40 charge
-  3. continue exploration
-- Remaining: about $33.17 in the exploration pot and $3.27 in the architect pot.
+- **Modal's bill:** $3.79 for this project so far, by resource H100 $2.80, L40S $0.36, CPU $0.27, RAM $0.34 and network $0.02. The ledger showed $3.87, so it was slightly conservative.
+- **Correction:** the interrupted architect call used **39 L40S-seconds**. That's the 457.6 s Modal billed from 22:00 to 24:00 UTC, minus 418.6 s used by the three logged calls. Its charge was corrected from $0.40 to **$0.0277**, and the change is recorded in the ledger's audit table.
+- **Bug found:** Modal reports billing hours without a timezone (they're UTC), and the first reconciliation attempt read them as local time. That's fixed.
+
+## 19. Changes for the next round (code ready, 62 tests pass)
+
+- **Schema-constrained proposals:**
+  - The architect's output is generated against a JSON schema built for each parent (vLLM structured outputs).
+  - Each operation has its exact fields and types, block types and methods are fixed enums, and every field that names an existing block only accepts that parent's real block ids.
+  - If constrained decoding fails, the call falls back to unconstrained output and records that.
+- **Failure feedback:** every candidate gets a diagnosis, which is shown to the architect and in the reports. The categories are:
+  - **invalid specification:** never reached training
+  - **transplant damage:** the weight migration cost loss at point A, but healing closed it
+  - **healing incomplete:** still catching up when training ended, so inconclusive
+  - **no effect:** started level and stayed level; new capacity unused at this scale
+  - **architecture worse:** fell behind, or stopped catching up
+- **Healing check:** a candidate badly hurt by its transplant (gap at A above 5× the threshold) that recovers at least half of it by B is extended to C before the architecture is judged.
+- **Telemetry for the architect:** a compact per-block table with:
+  - attention and MLP contribution to the residual stream
+  - neuron utilisation, the share of neuron importance held by the top 20% of neurons, and near-dead neurons
+  - gradient norms, and change per loop iteration
+- **Efficiency wins are measured, not just counted:**
+  - Each candidate's inference throughput and peak GPU memory are measured on the GPU and compared with its parent's.
+  - A FLOP saving only counts if the measured speed-up is at least 1% and memory doesn't grow by more than 2%.
+  - Being within the loss noise is reported as preliminary evidence, not proof.
+- **Structural exploration:** the architect sees how often each kind of change has been tried (width, depth, recurrence, sharing, branching, connectivity, new graph) and with what result. It's asked to favour the least-tried structural ideas, with at least one per call.
+- **Visualizations** (in both reports):
+  - an architecture diagram for every candidate: blocks in order, bar height = MLP neurons, changed blocks blue, new blocks orange, with loops, extra inputs and shared weights marked
+  - charts of block count, total MLP neurons and parameters per candidate against the original
+  - a diagram of the original model
+- **Reports published every cycle:** after each completed evolution cycle, and when exploration ends, `report/` is regenerated and pushed to this branch from the MacBook.
+
+## 20. Next
+
+Apply this round's code on the MacBook and resume exploration. That reattaches to cand_009 and repeats nothing. It continues until exploration completes, then stops.

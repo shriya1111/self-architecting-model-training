@@ -116,6 +116,32 @@ def data_fingerprint(data_dir: str | Path) -> Optional[str]:
     return p.read_text().strip() if p.exists() else None
 
 
+@torch.no_grad()
+def benchmark_inference(model, data, env, batch: int = 8, seq: Optional[int] = None, iters: int = 5) -> dict:
+    """Measured forward throughput and peak memory on the job's own GPU (not theoretical FLOPs)."""
+    seq = seq or env.eval.get("seq_len", 1024)
+    model.eval()
+    x, _ = data.batch(0, batch, seq, env.device)
+    cuda = env.device.startswith("cuda")
+    ctx = torch.autocast(device_type="cuda" if cuda else "cpu", dtype=env.amp_dtype or torch.bfloat16,
+                         enabled=env.amp_dtype is not None)
+    with ctx:
+        model(x, return_hidden=True)          # warm-up
+    if cuda:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    t0 = time.time()
+    with ctx:
+        for _ in range(iters):
+            model(x, return_hidden=True)
+    if cuda:
+        torch.cuda.synchronize()
+    dt = time.time() - t0
+    return {"tokens_per_s": batch * seq * iters / dt, "ms_per_batch": 1000 * dt / iters,
+            "peak_mem_gb": torch.cuda.max_memory_allocated() / 1e9 if cuda else None,
+            "batch": batch, "seq_len": seq, "device": env.device}
+
+
 def _point(model, env, streams, extra: Optional[dict] = None) -> dict:
     t0 = time.time()
     m = evaluate_point(model, streams, env.eval, env.device, env.amp_dtype, env.domain_streams())
@@ -210,6 +236,8 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
         out["params"], out["inference_flops_per_token"] = est.params, est.flops_per_token_fwd
         out["train_flops_per_token"] = est.flops_per_token_train
         out["spec"] = spec.to_dict()
+        if job.get("bench"):
+            out["bench"] = benchmark_inference(model, streams["select"], env)
         if job.get("eval_before"):
             out["point_A"] = _point(model, env, streams)
         teacher = None
@@ -263,6 +291,10 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             spec, sd, _ = load_qwen(job["repo"])
             save_checkpoint(out_path, spec, sd, None, env.store_dtype)
         out["spec"] = ArchitectureSpec.load(out_path / "spec.yaml").to_dict()
+
+    elif kind == "bench":
+        spec, sd, _ = load_checkpoint(job["ckpt"], with_opt=False)
+        out["bench"] = benchmark_inference(_build(spec, sd, env.device), streams["select"], env)
 
     elif kind == "telemetry":
         spec, sd, _ = load_checkpoint(job["ckpt"], with_opt=False)
