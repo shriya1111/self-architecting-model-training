@@ -348,6 +348,54 @@ Your objective changed the search as follows (code ready, 64 tests pass):
 - **Architect freedom:** the parameter cap is raised to +50% and loops to 6 passes; the only remaining limits are resource limits. The architect is told about adaptive loops, the targets, and that inactive structure earns no novelty.
 - **Lineages keep their changes and weights:** every child starts from its parent's trained checkpoint, and rejected and exploratory candidates keep their weights. Branch rules are unchanged: performance branches close after 2 unsuccessful generations, exploratory branches after 4.
 
+## 23. Exploration resumed: adaptive validation, cycles 1–2, fixes along the way
+
+**Adaptive-recurrence validation: $2.63 of its $3 cap.**
+- **cand_014** (cand_002's loop made adaptive, up to 3 passes): rejected.
+  - Its first T1 run hit a runtime allowance that was too tight; it was retried once.
+  - Result: +0.099 at A, +0.057 at B. Not recovering.
+- **cand_015** (new adaptive loop over blocks 20–21, re-injecting its input): +0.40 at A, recovered to +0.165 at B.
+  - Its T2 runs failed on a bug: MMLU, PIQA and GSM8K ran on their full test sets inside T2.
+  - The remaining cap could not pay for another T2, so its result is inconclusive.
+
+**Evolution so far:**
+- **cand_009** (from cycle 1): rejected, +0.014 at A, +0.010 at B.
+- **Cycle 2** tried:
+  - extra hidden-size regions
+  - parallel MLP branches
+  - an adaptive loop over the last block (cand_018)
+  - weight sharing between the first and last blocks
+  - further loops
+- **cand_018** started +10.9 behind after the transplant, then recovered to +0.039 at C and was still closing. It is kept as an exploratory parent.
+- Several candidates showed **no effect**: their new zero-initialized parts barely moved at the low healing learning rate.
+
+**Fixes made during the run** (each tested, pushed, then merged on the MacBook):
+- **Job allowances:**
+  - reservations allow for container start-up plus a 1.5× margin; billing still uses measured time
+  - a job stopped by its own runtime allowance is retried once
+  - failed runs count against sub-budget caps
+- **T2:**
+  - writes a separate checkpoint, so a retry restarts from intact T1 weights
+  - a failure marks only that candidate
+  - search-time capability checks run only the listed benchmarks, each capped
+- **Resume:**
+  - proposals are matched by what they do (parent, kind, normalized operations), not by the whole record, so old proposals are not re-run
+  - the starting experiments are no longer re-proposed
+- **Malformed architect operations** are rejected at T0 instead of stopping the search.
+- **Architect output:**
+  - full-graph proposals are written compactly; nodes inherit their parent's settings
+  - complete proposals in a cut-off response are kept
+  - output room is up to 10k tokens
+- **Novelty:**
+  - a branch that reaches the stream only through an unused merge counts as inactive
+  - an exploratory parent must add at least 0.02 of its own active novelty over its parent
+  - novelty and roles are re-scored at the start of each cycle
+- **New structure learns faster:**
+  - parameters a candidate creates (new blocks, merge and halting weights) train at 10× the healing learning rate
+  - pretrained weights keep 1e-5
+  - controls have no new parameters, so they are unaffected
+  - this applies from cycle 3 on; earlier candidates trained without it
+
 ## 23. Next
 
 Apply this round on the MacBook, then resume:

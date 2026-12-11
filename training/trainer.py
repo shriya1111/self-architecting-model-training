@@ -36,6 +36,10 @@ class TrainConfig:
     distill_alpha: float = 0.0        # weight of KL(teacher || student); 0 = plain NTP
     distill_temperature: float = 1.0
     grad_checkpointing: bool = False
+    # parameters a structural change created (new blocks, merge and halting weights) start at
+    # zero or at random and need far more movement than pretrained weights: they get lr x this
+    new_param_lr_mult: float = 1.0
+    fast_params: tuple = ()
 
 
 @dataclass
@@ -89,10 +93,18 @@ def train_tokens(model: GraphModel, data: TokenStream, n_tokens: int, offset: in
     """Train for n_tokens starting at absolute token `offset`. Returns (result, named optimizer state)."""
     model.to(device).train()
     model.grad_checkpointing = cfg.grad_checkpointing
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
-    no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay},
-                             {"params": no_decay, "weight_decay": 0.0}], lr=cfg.lr, betas=cfg.betas)
+    fast = set(cfg.fast_params) if cfg.new_param_lr_mult != 1.0 else set()
+    groups = []
+    for is_fast in (False, True):
+        mult = cfg.new_param_lr_mult if is_fast else 1.0
+        named = [(n, p) for n, p in model.named_parameters() if (n in fast) == is_fast]
+        decay = [p for n, p in named if p.dim() >= 2]
+        no_decay = [p for n, p in named if p.dim() < 2]
+        if decay:
+            groups.append({"params": decay, "weight_decay": cfg.weight_decay, "lr_mult": mult})
+        if no_decay:
+            groups.append({"params": no_decay, "weight_decay": 0.0, "lr_mult": mult})
+    opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas)
     if opt_state:
         load_named_optimizer_state(model, opt, opt_state)
     per_step = cfg.batch_size * cfg.seq_len
@@ -106,7 +118,7 @@ def train_tokens(model: GraphModel, data: TokenStream, n_tokens: int, offset: in
     for step in range(steps):
         done = step * per_step
         for g in opt.param_groups:
-            g["lr"] = lr_at(done, steps * per_step, cfg)
+            g["lr"] = lr_at(done, steps * per_step, cfg) * g.get("lr_mult", 1.0)
         x, y = data.batch(offset + done, cfg.batch_size, cfg.seq_len, device)
         with torch.autocast(device_type="cuda" if device.startswith("cuda") else "cpu",
                             dtype=amp_dtype or torch.bfloat16, enabled=amp_dtype is not None):

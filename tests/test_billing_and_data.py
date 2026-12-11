@@ -638,3 +638,31 @@ def test_branch_behind_dead_merge_counts_as_inactive():
     n_dead = score(r.spec, m.spec, [], dead)["novelty_vs_root"]
     n_live = score(r.spec, m.spec, [], live)["novelty_vs_root"]
     assert n_dead < 1e-9 < n_live
+
+
+def test_new_parameters_get_a_faster_learning_rate():
+    import sys
+    sys.path.insert(0, "tests")
+    import torch
+    from conftest import tiny_model
+    from training.trainer import TrainConfig, train_tokens
+
+    class Stream:
+        def batch(self, off, b, t, device):
+            g = torch.Generator().manual_seed(off)
+            x = torch.randint(0, 256, (b, t + 1), generator=g)
+            return x[:, :-1], x[:, 1:]
+
+    m = tiny_model()
+    fast = ("blocks.block_3.mlp.down.weight",)
+    before = {n: p.detach().clone() for n, p in m.named_parameters()}
+    cfg = TrainConfig(batch_size=2, seq_len=16, lr=1e-4, warmup_tokens=0, new_param_lr_mult=10.0,
+                      fast_params=fast)
+    names = dict(m.named_parameters())
+    if fast[0] not in names:
+        fast = (next(n for n in names if n.endswith("weight") and names[n].dim() == 2),)
+        cfg.fast_params = fast
+    _, _ = train_tokens(m, Stream(), 64, 0, cfg)
+    moved = {n: (p.detach() - before[n]).abs().mean().item() for n, p in m.named_parameters()}
+    slow = [v for n, v in moved.items() if n not in fast and names[n].dim() == 2]
+    assert moved[fast[0]] > 3 * (sum(slow) / len(slow))

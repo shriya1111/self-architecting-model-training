@@ -5,6 +5,7 @@ root (a local directory, or a Modal Volume mounted at the same path).
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import time
@@ -208,6 +209,10 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
 
     elif kind in ("heal", "extend", "consolidate", "baseline"):
         spec, sd, opt = load_checkpoint(job["parent_ckpt"], with_opt=True)
+        # parameters this candidate created train faster (see TrainConfig.new_param_lr_mult);
+        # a T2 extension keeps the list of its own T1, a new change starts its own list
+        fast_file = Path(job["parent_ckpt"]) / "fast_params.json"
+        fast = json.loads(fast_file.read_text()) if kind == "extend" and fast_file.exists() else []
         if job.get("proposal"):
             prop = Proposal.model_validate(job["proposal"])
             other = None
@@ -230,7 +235,11 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             if opt is not None:
                 opt, rep = transfer_optimizer_state(opt, res.state_dict, res.index_maps, res.renamed)
                 out["migration"]["optimizer"] = rep
+            parent_keys = set(sd)
             spec, sd = res.spec, res.state_dict
+            fast = sorted(k for k in sd if (k not in parent_keys and k not in res.renamed)
+                          or k.startswith(("merges.", "halting.")))
+            out["fast_params"] = len(fast)
         model = _build(spec, sd, env.device)
         est = estimate(spec, job.get("flops_seq_len") or env.train.get("seq_len", 1024))
         out["params"], out["inference_flops_per_token"] = est.params, est.flops_per_token_fwd
@@ -259,8 +268,10 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
                 if left <= 0:
                     out["stopped_early"] = True
                     break
+            tcfg = _train_cfg(env, job.get("train"))
+            tcfg.fast_params = tuple(fast)
             tr, opt = train_tokens(model, streams["train"], seg, job["offset"] + done,
-                                   _train_cfg(env, job.get("train")), env.device, env.amp_dtype, opt, teacher, left)
+                                   tcfg, env.device, env.amp_dtype, opt, teacher, left)
             done += tr.tokens
             curve += [(done - tr.tokens + t, l) for t, l in tr.loss_curve]
             tr_total = tr
@@ -293,6 +304,8 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
         if job.get("out_ckpt") and not out.get("nonfinite"):
             save_checkpoint(job["out_ckpt"], spec, model.state_dict(),
                             opt if job.get("keep_optimizer", True) else None, env.store_dtype)
+            if fast:
+                (Path(job["out_ckpt"]) / "fast_params.json").write_text(json.dumps(fast))
             out["ckpt_bytes"] = checkpoint_bytes(job["out_ckpt"])
 
     elif kind == "make_root":
