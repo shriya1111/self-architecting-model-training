@@ -607,11 +607,29 @@ class Search:
         upto = self.cfg.t1_tokens + self.cfg.t2_tokens
         ratio = (c.inference_flops_per_token or 1) / max(parent.inference_flops_per_token or 1, 1)
         job = {"job_id": f"{c.id}/T2", "kind": "extend", "parent_ckpt": c.checkpoint, "tokens": self.cfg.t2_tokens,
-               "offset": self.lineage_offset(parent.id) + c.tokens_trained, "out_ckpt": c.checkpoint,
+               "offset": self.lineage_offset(parent.id) + c.tokens_trained,
+               # a separate output keeps the T1 checkpoint intact, so a retried T2 restarts from it
+               "out_ckpt": c.checkpoint.rstrip("/") + ".T2",
                "telemetry": True, "benchmarks": bool(self.cfg.capability_limits),
                "bench_limits": self.cfg.capability_limits}
         c.tier = "T2"
-        out = self.run(self.pot(), job, self.est_cost(self.cfg.t2_tokens, 1, ratio))
+        try:
+            out = self.run(self.pot(), job, self.est_cost(self.cfg.t2_tokens,
+                                                          3 if self.cfg.capability_limits else 1, ratio))
+        except (BudgetError, StagePaused):
+            raise
+        except Exception as e:
+            c.status, c.status_reason = "failed", f"T2 job failed: {e}"
+            self.archive.put(c, "t2_failed")
+            return c
+        t1_ckpt, c.checkpoint = c.checkpoint, job["out_ckpt"]
+        try:   # the T1 copy keeps its weights (the lineage record); its optimizer state is dropped
+            self.ex.drop_optimizer_state(t1_ckpt)
+            files = self.state.setdefault("storage", {}).setdefault("files", {})
+            if t1_ckpt in files and c.params:
+                files[t1_ckpt] = int(c.params * 2)
+        except Exception as e:
+            self.log(f"{c.id}: could not trim the T1 checkpoint: {e}")
         ctl = self.control(parent.id, upto)
         c.tokens_trained += out["trained_tokens"]
         c.flops_trained += out["train_flops"]
@@ -666,6 +684,8 @@ class Search:
             self.log(f"{c.id}: healing check (A {ga:+.4f} -> B {gb:+.4f}), extending to C")
         if clear_win or efficient or plausible or healing:
             c = self.t2(c)
+            if c.status == "failed":
+                return c
             gc = c.points["C"].gap
             ret_ok = self.retention_ok(c.points["C"])
             if gc < -thr and ret_ok:
