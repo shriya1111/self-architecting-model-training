@@ -288,7 +288,8 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             from evaluation.benchmarks import run_suite
             tok = AutoTokenizer.from_pretrained(env.tokenizer)
             out["capabilities"] = run_suite(model, env.bench_dir, tok, env.device,
-                                            job.get("bench_limits") or env.bench_limits)
+                                            job.get("bench_limits") or env.bench_limits,
+                                            only_limited=bool(job.get("bench_limits")))
         if job.get("out_ckpt") and not out.get("nonfinite"):
             save_checkpoint(job["out_ckpt"], spec, model.state_dict(),
                             opt if job.get("keep_optimizer", True) else None, env.store_dtype)

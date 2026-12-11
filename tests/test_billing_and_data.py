@@ -576,3 +576,18 @@ def test_timeout_retry_policy():
     assert Search.timeout_retryable(r)
     assert not Search.timeout_retryable({**r, "retried": True})
     assert not Search.timeout_retryable({"status": "failed", "error": "CUDA error"})
+
+
+def test_search_benchmarks_only_listed(tmp_path):
+    import json as _j
+    from evaluation import benchmarks as B
+    for n in ("arc_easy", "mmlu"):
+        (tmp_path / f"{n}.jsonl").write_text("\n".join(_j.dumps({"q": i}) for i in range(5)))
+    seen = []
+    orig = B.multiple_choice_accuracy
+    B.multiple_choice_accuracy = lambda m, items, enc, dev: (seen.append(len(items)), {"accuracy": 0.5})[1]
+    try:
+        out = B.run_suite(None, tmp_path, None, limits={"arc_easy": 2}, only_limited=True)
+    finally:
+        B.multiple_choice_accuracy = orig
+    assert set(out) == {"arc_easy"} and seen == [2]

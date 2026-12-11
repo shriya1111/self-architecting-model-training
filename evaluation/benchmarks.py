@@ -78,18 +78,21 @@ def gsm8k_accuracy(model: GraphModel, items: list[dict], encode, decode, fewshot
 
 
 def run_suite(model: GraphModel, bench_dir: str | Path, tokenizer, device="cpu", limits: Optional[dict] = None,
-              fewshot_gsm8k: str = "") -> dict:
-    """Run every prepared benchmark found in bench_dir."""
+              fewshot_gsm8k: str = "", only_limited: bool = False) -> dict:
+    """Run every prepared benchmark found in bench_dir.
+
+    only_limited: run just the benchmarks named in `limits` (each capped at its item
+    count); used inside the search, where a full MMLU/GSM8K pass would dwarf training."""
     limits = limits or {}
     bench_dir = Path(bench_dir)
     enc = lambda s: tokenizer.encode(s, add_special_tokens=False)  # noqa: E731
     out = {}
     for name in ("arc_easy", "hellaswag", "piqa", "mmlu"):
         p = bench_dir / f"{name}.jsonl"
-        if p.exists():
+        if p.exists() and (name in limits or not only_limited):
             out[name] = multiple_choice_accuracy(model, load_jsonl(p, limits.get(name)), enc, device)["accuracy"]
     p = bench_dir / "gsm8k.jsonl"
-    if p.exists():
+    if p.exists() and ("gsm8k" in limits or not only_limited):
         out["gsm8k"] = gsm8k_accuracy(model, load_jsonl(p, limits.get("gsm8k")), enc, tokenizer.decode,
                                       fewshot_gsm8k, device=device, eos_token_id=tokenizer.eos_token_id)["accuracy"]
     return out
