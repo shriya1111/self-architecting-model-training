@@ -57,7 +57,7 @@ architect:
   max_cost_per_call: 0.40     # reservation (and so runtime cap, ~8 min) per call, incl. cold start
   download_max_cost: 0.25     # one-time CPU job that puts the weights on the volume
   temperature: 0.7
-  max_tokens: 6144            # room for 4 proposals with reasoning
+  max_tokens: 10000            # room for 4 proposals with reasoning
 
 search:
   ckpt_root: /vol/checkpoints

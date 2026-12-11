@@ -600,3 +600,25 @@ def test_proposal_core_ignores_prose_and_aliases():
     b = {**a, "ops": [{**a["ops"][0], "type": "mlp"}], "expected_benefit": "b", "new_field": 1}
     assert Search.proposal_core(a) == Search.proposal_core(b)
     assert Search.proposal_core(a) != Search.proposal_core({**a, "parent": "q"})
+
+
+def test_truncated_architect_response_keeps_complete_proposals():
+    from architect.external_controller import parse_proposals
+    text = ('{"observations": "x", "proposals": [{"kind": "modify", "parent": "root", "ops": '
+            '[{"op": "insert_block", "after": "block_1", "id": "nb"}]}, {"kind": "new_graph", "new_spec": {"nodes": [{"id": "blo')
+    ps = parse_proposals(text, "root")
+    assert len(ps) == 1 and ps[0].ops[0]["op"] == "insert_block"
+
+
+def test_compact_new_spec_inherits_from_parent():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_spec
+    from architect.proposal_validator import expand_compact_spec
+    p = tiny_spec()
+    s = expand_compact_spec({"nodes": [{"id": "block_0"}, {"id": "m1", "type": "mlp", "like": "block_1",
+                                                          "intermediate_dim": 96}, {"id": "block_3"}]}, p)
+    assert s.node_ids() == ["block_0", "m1", "block_3"]
+    assert s.node("m1").type == "mlp" and s.node("m1").intermediate_dim == 96
+    assert s.node("block_3").hidden_dim == p.node("block_3").hidden_dim
+    assert s.output.source == "block_3" and [c.from_ for c in s.connections][1] == ["block_0"]

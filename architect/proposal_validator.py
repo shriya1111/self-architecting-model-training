@@ -68,13 +68,51 @@ def needs_importance(proposal: Proposal) -> bool:
     return proposal.kind == "modify" and any(op.get("op") in PRUNING_OPS for op in proposal.ops)
 
 
+def expand_compact_spec(new_spec: dict, parent_spec: ArchitectureSpec) -> ArchitectureSpec:
+    """Accept a compact graph from the architect and fill the rest from the parent.
+
+    - a node only needs "id" (and "type" if new); missing fields come from the parent's node
+      with the same id, else from the parent node named in "like", else the first parent node
+    - "connections" may be omitted for a plain chain in node order (embedding -> ... -> output)
+    - "embedding" and "output" default to the parent's; output.source defaults to the last node
+    """
+    d = dict(new_spec.get("architecture", new_spec))
+    base = parent_spec.to_dict()
+    by_id = {n["id"]: n for n in base["nodes"]}
+    nodes = []
+    for n in d.get("nodes") or []:
+        n = dict(n)
+        tmpl = by_id.get(n.get("like")) or by_id.get(n.get("id")) or base["nodes"][0]
+        n.pop("like", None)
+        full = {k: v for k, v in tmpl.items() if k not in ("id", "share_with")}
+        if n.get("type") and n.get("type") != tmpl.get("type"):
+            full["type"] = n["type"]
+        full.update(n)
+        nodes.append(full)
+    d["nodes"] = nodes
+    d.setdefault("name", base.get("name", "unnamed") + "-new")
+    d.setdefault("embedding", base["embedding"])
+    if not d.get("connections"):
+        prev, conns = "embedding", []
+        for n in nodes:
+            conns.append({"from": [prev], "to": n["id"]})
+            prev = n["id"]
+        d["connections"] = conns
+    out = dict(base["output"])
+    out.update(d.get("output") or {})
+    if not (d.get("output") or {}).get("source") and nodes:
+        out["source"] = nodes[-1]["id"]
+    d["output"] = out
+    return ArchitectureSpec.from_dict(d)
+
+
 def migrate(proposal: Proposal, parent_spec: ArchitectureSpec, parent_sd: dict,
             other: Optional[tuple[ArchitectureSpec, dict]] = None, seed: int = 0,
             importance: Optional[dict] = None) -> MigrationResult:
     if proposal.kind == "modify":
         return apply_ops(parent_spec, parent_sd, proposal.ops, seed=seed, importance=importance)
     if proposal.kind == "new_graph":
-        return apply_new_graph(parent_spec, parent_sd, ArchitectureSpec.from_dict(proposal.new_spec), seed=seed)
+        return apply_new_graph(parent_spec, parent_sd, expand_compact_spec(proposal.new_spec, parent_spec), seed=seed)
     if proposal.kind == "crossover":
         if other is None:
             raise CrossoverError("crossover needs the second parent")
@@ -107,7 +145,7 @@ def validate_proposal(proposal: Proposal, archive: Archive, limits: ResourceLimi
         if proposal.kind == "new_graph":
             if not proposal.new_spec:
                 return T0Result(ok=False, reason="new_graph proposal without new_spec")
-            ArchitectureSpec.from_dict(proposal.new_spec)
+            expand_compact_spec(proposal.new_spec, parent_spec)
         other = None
         if proposal.kind == "crossover":
             if proposal.crossover_with not in archive:

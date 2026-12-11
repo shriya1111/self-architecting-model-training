@@ -133,7 +133,7 @@ class ArchitectLLM:
         from vllm import LLM
         # weights come from the volume (pre-downloaded by a CPU job); eager mode skips CUDA-graph
         # capture, which shortens every cold start since the GPU is shut down between calls
-        self.llm = LLM(model=self.model, max_model_len=16384, gpu_memory_utilization=0.90,
+        self.llm = LLM(model=self.model, max_model_len=24576, gpu_memory_utilization=0.90,
                        enforce_eager=True, download_dir="/vol/hf/hub")
 
     @modal.method()

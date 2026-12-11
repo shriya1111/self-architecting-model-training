@@ -77,12 +77,19 @@ Return ONLY a JSON object:
   "parent": "<candidate id>",
   "reasoning": "<why this change, given the observations, 2-4 sentences>",
   "ops": [{{"op": "...", ...}}],            # for modify
-  "new_spec": {{...}},                      # for new_graph (same schema as the parent spec)
+  "new_spec": {{...}},                      # for new_graph: compact form, see below
   "crossover_with": "<id>", "take_from_b": ["node ids"],   # for crossover
   "expected_benefit": "...", "risks": "...",
   "estimated_compute": "e.g. +4% params, +9% inference FLOPs",
   "migration_strategy": "...",
   "predicted_val_loss_delta": <float, predicted point-B gap vs control>}}
+
+new_spec is written compactly, never as a full dump of the parent:
+  {{"nodes": [{{"id": "block_0"}}, {{"id": "x1", "type": "mlp", "like": "block_3", "intermediate_dim": 2048}}, ...],
+    "connections": [...only if the graph is not a plain chain in node order...],
+    "recurrence": [...optional...]}}
+A node with an existing id keeps that node's settings and weights; "like" copies the settings of
+another node; give only the fields that change. Write the JSON without indentation.
 """
 
 
@@ -262,6 +269,26 @@ class ModalArchitect:
                 return out
 
 
+def salvage_proposals(text: str) -> dict:
+    """Complete proposal objects from a truncated response (the cut-off one is dropped)."""
+    dec = json.JSONDecoder()
+    k = text.find('"proposals"')
+    out = []
+    if k >= 0:
+        i = text.find("[", k) + 1
+        while 0 < i < len(text):
+            while i < len(text) and text[i] in " \t\r\n,":
+                i += 1
+            if i >= len(text) or text[i] != "{":
+                break
+            try:
+                obj, i = dec.raw_decode(text, i)
+            except json.JSONDecodeError:
+                break
+            out.append(obj)
+    return {"proposals": out, "truncated": True}
+
+
 def parse_proposals(text: str, default_parent: str) -> list[Proposal]:
     import re
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()  # open models may emit reasoning
@@ -269,8 +296,13 @@ def parse_proposals(text: str, default_parent: str) -> list[Proposal]:
     if starts:  # tolerate code fences or prose around the JSON
         a = min(starts)
         b = max(text.rfind("}"), text.rfind("]"))
-        text = text[a:b + 1]
-    data = json.loads(text)
+        text = text[a:b + 1] if b > a else text[a:]
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = salvage_proposals(text)   # a response cut off mid-way keeps its complete proposals
+        if not data["proposals"]:
+            raise
     if isinstance(data, list):
         items = data
     else:
