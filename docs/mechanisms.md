@@ -10,6 +10,7 @@ What the architect can actually build is set by the graph engine (`model/`), the
 | Heterogeneous residual widths per block | `set_hidden_dim` (a learned projection at each width boundary) | growing is exact (zero padding plus RMSNorm rescaling); shrinking selects dimensions (approximate) | `test_migration.py` |
 | Adding, removing, duplicating and reordering blocks | `insert_block`, `remove_block`, `duplicate_block`, `swap_blocks` | insert is exact (starts as identity); the others are approximate | `test_migration.py` |
 | Attention-only and MLP-only blocks | block `type` = `attention` / `mlp` | new blocks start as identity | `test_migration.py` |
+| **Adaptive recurrence (dynamic computation)** | `add_loop(adaptive=true)`, `make_loop_adaptive`: per-token learned halting (Graves-style ACT), up to `iterations` passes, a ponder cost in the loss | near-exact at insertion (the halting unit starts biased against halting) | `test_graph_engine.py` (equivalence at insertion, causality, KV cache, halting gradients) |
 | Fixed-count recurrence (loops over one or more blocks) | `add_loop`, `set_loop_iterations`, `remove_loop`; shared or separate weights per pass; optional re-injection of the loop input | reuses pretrained weights (approximate when there's more than 1 iteration) | `test_graph_engine.py` (forward/backward, KV cache, gradient = sum over iterations) |
 | Weight sharing between blocks | `share_weights`, `unshare_weights` | approximate / exact | `test_graph_engine.py` |
 | Branching (parallel blocks) | `add_parallel_branch` | exact (zero-weight merge) | `test_migration.py` |
@@ -26,7 +27,6 @@ Causality is checked on every candidate before any training, and the KV cache is
 
 | Mechanism | What's missing | Effort |
 |---|---|---|
-| **Dynamic computation** (adaptive halting / input-dependent loop counts, early exit) | a learned halting unit, a ponder-cost term in the loss, KV-cache handling for a variable number of steps | medium |
 | Mixture-of-experts / per-token routing | a router primitive, load-balancing loss, expert-parallel weight migration (split one MLP into experts) | medium–large |
 | Conditional execution (skip a block per token) | gating with straight-through estimators; the FLOP and throughput accounting must become data-dependent | medium |
 | Alternative attention (sliding window, linear/kernel attention, grouped-query changes on the fly) | new attention primitives; weight migration from full attention | medium |
@@ -35,4 +35,4 @@ Causality is checked on every candidate before any training, and the KV cache is
 | New activation functions | out of scope by your design (activations are fixed) | — |
 | Primitives invented by the architect | the doc requires independent review and testing before use; deferred | — |
 
-**Dynamic computation is the most direct extension:** the loop machinery and per-iteration KV cache already exist. It would need implementing, testing and a few dollars of validation, so I'll only add it if you want it.
+**Note on adaptive recurrence:** halting is per token, but the batched implementation still computes every pass for every token, weighting each pass's output. So it changes *what* is computed and the *expected* number of passes (reported as passes per token), not the measured GPU time. Real compute savings would need per-token early exit in the kernel, which is a further extension. Efficiency claims stay tied to measured throughput, as before.

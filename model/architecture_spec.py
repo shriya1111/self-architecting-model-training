@@ -76,6 +76,11 @@ class RecurrenceSpec(BaseModel):
     iterations: int = Field(ge=1, le=MAX_ITERATIONS_HARD_CAP)
     share_weights: bool = True
     reinject_input: bool = False
+    # Adaptive recurrence (learned halting, Graves-style ACT): per token, a halting unit after
+    # each pass decides how much weight that pass's output gets; `iterations` is the maximum.
+    adaptive: bool = False
+    halt_threshold: float = Field(default=0.99, gt=0.5, lt=1.0)
+    ponder_cost: float = Field(default=0.001, ge=0.0)   # loss weight on expected passes per token
 
 
 class OutputSpec(BaseModel):

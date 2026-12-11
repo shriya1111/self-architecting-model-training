@@ -325,6 +325,34 @@ Your objective changed the search as follows (code ready, 64 tests pass):
 
 **Expectation:** with about $33 of exploration left, a few million tokens per candidate and fair compute-matched comparisons, a *substantial* win over both the original model and the matched baseline is unlikely. Every result, positive or negative, will be reported as measured.
 
-## 22. Next
+## 22. Adaptive recurrence, topology-aware novelty, cumulative targets (code ready, 68 tests pass)
 
-Apply this round on the MacBook, then resume exploration until the budget or search progress stops it.
+- **Adaptive recurrence (dynamic computation) is implemented:** `add_loop(adaptive=true)` and `make_loop_adaptive`.
+  - It uses Graves-style adaptive computation time: a learned halting unit after each pass decides, per token, how much weight that pass's output gets, up to a maximum number of passes.
+  - A small ponder cost in the loss rewards using fewer passes.
+  - Converting a fixed loop starts out matching it (within 1e-3). It stays causal, generation with the KV cache matches a full forward pass, and the halting unit trains.
+  - Mean passes per token is recorded for every adaptive loop.
+- **Initial validation, hard-capped at $3** of the exploration pot (enforced per job):
+  - cand_002's loop made adaptive, up to 3 passes (novelty 0.30, max FLOPs +21.8%)
+  - a new adaptive loop over blocks 20–21 of the original model, re-injecting its input (novelty 0.25, max FLOPs +10.9%)
+- **Topology distance:** novelty is now half mechanism counts and half graph topology, a Weisfeiler–Lehman comparison of the labelled computational graph including loop back-edges, merges and sharing. Two graphs with equal feature counts but different wiring are now told apart.
+- **No reward for inactive structure:** after training, every non-standard mechanism's activity is measured:
+  - merge weight of each extra input
+  - change of the stream per extra loop pass, or extra passes actually used for adaptive loops
+  - each block's residual contribution
+  - loop-input re-injection
+
+  Inactive ones are removed before novelty is scored.
+- **Cumulative tracking:** every candidate is compared with the original Qwen3, and with the unchanged model trained on the same token stream for the lineage's total tokens, and for the tokens its total training FLOPs would buy.
+- **Research targets (flagged, not acceptance thresholds):** at least 5% lower loss than the cumulative baseline at matched compute, or at least 20% fewer inference FLOPs at comparable quality, with measured speed not lower.
+- **Architect freedom:** the parameter cap is raised to +50% and loops to 6 passes; the only remaining limits are resource limits. The architect is told about adaptive loops, the targets, and that inactive structure earns no novelty.
+- **Lineages keep their changes and weights:** every child starts from its parent's trained checkpoint, and rejected and exploratory candidates keep their weights. Branch rules are unchanged: performance branches close after 2 unsuccessful generations, exploratory branches after 4.
+
+## 23. Next
+
+Apply this round on the MacBook, then resume:
+1. reattach to cand_009
+2. run the $3 adaptive validation
+3. run exploration until the budget or search progress stops it
+
+Reports are pushed to GitHub after every cycle.

@@ -112,6 +112,10 @@ def estimate(spec: ArchitectureSpec, seq_len: int = 2048) -> Estimate:
     for r in spec.recurrence:
         if r.reinject_input:
             params += 1
+        if r.adaptive:   # halting unit: Linear(d, 1), evaluated after every pass
+            d = spec.node(r.blocks[-1]).hidden_dim
+            params += d + 1
+            flops += 2 * d * r.iterations
     ep, ef = _edge_projection_params(spec)
     params += ep
     flops += ef

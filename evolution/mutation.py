@@ -21,7 +21,8 @@ OPS: dict[str, tuple[tuple, tuple, str]] = {
     "duplicate_block": (("node", "id"), (), "insert a copy of a block right after it"),
     "swap_blocks": (("a", "b"), (), "reorder a sequential pair a->b into b->a"),
     "set_hidden_dim": (("nodes", "dim"), ("keep_idx",), "give a set of nodes (same current width) a new residual width; projections are added at the boundaries"),
-    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input"), "run a chain of blocks repeatedly (bounded, fixed count)"),
+    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input", "adaptive"), "run a chain of blocks repeatedly (iterations = maximum; adaptive=true lets each token learn how many passes to use)"),
+    "make_loop_adaptive": (("first_block",), ("iterations", "halt_threshold", "ponder_cost"), "turn an existing loop into an adaptive one: per-token learned halting, input-dependent number of passes (iterations = maximum)"),
     "set_loop_iterations": (("first_block", "iterations"), (), "change a loop's iteration count"),
     "remove_loop": (("first_block",), (), "remove a loop"),
     "share_weights": (("node", "target"), (), "make a node reuse another node's weights (same shape)"),
@@ -98,7 +99,11 @@ def describe_op(op: dict) -> str:
     if n == "add_loop":
         sh = "shared weights" if g("share_weights", True) else "separate weights per pass"
         ri = ", re-injecting the loop input" if g("reinject_input") else ""
-        return f"run {' -> '.join(g('blocks') or [])} {g('iterations')} times ({sh}{ri})"
+        ad = ", adaptive halting" if g("adaptive") else ""
+        return f"run {' -> '.join(g('blocks') or [])} up to {g('iterations')} times ({sh}{ri}{ad})"
+    if n == "make_loop_adaptive":
+        mx = f" (up to {g('iterations')} passes)" if g("iterations") else ""
+        return f"make the loop starting at {g('first_block')} adaptive: each token learns how many passes to use{mx}"
     if n == "set_loop_iterations":
         return f"change the loop starting at {g('first_block')} to {g('iterations')} iterations"
     if n == "remove_loop":
@@ -167,7 +172,11 @@ def apply_op(spec: ArchitectureSpec, sd: dict, op: dict[str, Any], seed: int = 0
         return W.change_hidden_dim(spec, sd, op["nodes"], int(op["dim"]), keep_idx=op.get("keep_idx"))
     if n == "add_loop":
         return L.add_loop(spec, sd, op["blocks"], int(op["iterations"]), bool(op.get("share_weights", True)),
-                          bool(op.get("reinject_input", False)), seed=seed)
+                          bool(op.get("reinject_input", False)), seed=seed, adaptive=bool(op.get("adaptive", False)))
+    if n == "make_loop_adaptive":
+        return L.make_loop_adaptive(spec, sd, op["first_block"], op.get("iterations"),
+                                    float(op.get("halt_threshold", 0.99)), float(op.get("ponder_cost", 0.001)),
+                                    seed=seed)
     if n == "set_loop_iterations":
         return L.set_loop_iterations(spec, sd, op["first_block"], int(op["iterations"]), seed=seed)
     if n == "remove_loop":

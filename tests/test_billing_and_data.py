@@ -515,3 +515,56 @@ def test_roles_pareto_and_branch_kinds(tmp_path):
     kinds = {k: v["kind"] for k, v in s.state["branches"].items()}
     assert kinds["cand_a"] == "performance" and kinds["cand_c"] == "exploratory"
     assert s.patience("performance") == 2 and s.patience("exploratory") == 4
+
+
+def test_topology_and_activity_aware_novelty():
+    from evolution.novelty import score as novelty_score
+    from migration import layer_migration as L
+    from migration.weight_transfer import fresh_state
+    root = tiny_spec()
+    sd = fresh_state(root)
+    early = L.add_loop(root, sd, ["block_0", "block_1"], 2).spec
+    late = L.add_loop(root, sd, ["block_2", "block_3"], 2).spec
+    # same mechanism counts, different wiring: topology tells them apart
+    s_early, s_late = novelty_score(early, root, []), novelty_score(late, root, [late])
+    assert s_early["feature_distance"] == s_late["feature_distance"]
+    assert novelty_score(early, root, [late])["novelty_vs_archive"] > 0
+    # an inactive skip connection (merge weight ~0 after training) earns no novelty
+    skip = L.add_skip(root, sd, "block_0", "block_3").spec
+    active = novelty_score(skip, root, [], {"merge:block_3:block_0": 0.4})
+    dead = novelty_score(skip, root, [], {"merge:block_3:block_0": 0.001})
+    assert active["novelty_vs_root"] > 0 and dead["novelty_vs_root"] == 0
+    assert "branching/skips" not in dead["mechanisms"]
+
+
+def test_tag_cap_is_enforced(tmp_path):
+    from experiments.budget import BudgetError
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    s.ledger.advance_phase("exploration")
+    s.cfg.tag_caps = {"adaptive_validation": 0.05}
+    s.spend_tag = "adaptive_validation"
+    with pytest.raises(BudgetError):
+        s.run("exploration", {"job_id": "big", "kind": "evaluate"}, 0.10)   # would exceed the cap
+    s.run("exploration", {"job_id": "small", "kind": "evaluate"}, 0.04)
+    assert 0 <= s.state["tag_spend"]["adaptive_validation"] <= 0.05
+
+
+def test_cumulative_tracking_against_original_and_baseline(tmp_path):
+    from evolution.archive import PointMetrics, PointPair
+    s = make_search(tmp_path, FakeExecutor({"L40S": 1, "H100": 1}))
+    s.ledger.advance_phase("exploration")
+    s.state["root_flops_train"] = 30.0
+    s.state["threshold"] = 0.004
+    root = s.archive.get("root")
+    root.inference_flops_per_token = 10.0
+    root.evaluations["current"] = {"val_loss": 3.0, "retention_loss": 3.1}
+    s.archive.put(root)
+    c = Candidate(id="cand_x", parent_ids=["root"], spec=tiny_spec().to_dict(), fingerprint="x", status="trained",
+                  tokens_trained=1000, flops_trained=30000.0, inference_flops_per_token=7.5, checkpoint="ck")
+    s.archive.put(c)
+    s.record_cumulative(c, "B", {"val_loss": 2.80, "retention_loss": 3.0})   # fake control stays at 3.0
+    cu = c.evaluations["cumulative"]["B"]
+    assert cu["vs_original"] == pytest.approx(-0.2)
+    assert cu["relative_loss_change_matched_compute"] == pytest.approx(-0.2 / 3.0)
+    assert cu["meets_loss_target"] is True and cu["meets_compute_target"] is True   # 25% cheaper and better
+    assert cu["inference_flops_vs_original"] == pytest.approx(0.75)

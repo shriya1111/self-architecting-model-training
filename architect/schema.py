@@ -12,7 +12,7 @@ from evolution.mutation import OPS
 
 ID_PATTERN = "^[A-Za-z][A-Za-z0-9_]*$"
 INT_FIELDS = {"width", "dim", "iterations", "intermediate_dim", "num_heads", "num_kv_heads", "hidden_dim"}
-BOOL_FIELDS = {"share_weights", "reinject_input"}
+BOOL_FIELDS = {"share_weights", "reinject_input", "adaptive"}
 
 
 def _existing(spec: ArchitectureSpec, with_embedding: bool) -> dict:
@@ -45,6 +45,10 @@ def op_schema(name: str, spec: ArchitectureSpec, max_iterations: int = 4) -> dic
                                                                   "intermediate_dim") else 1}
         elif f in BOOL_FIELDS:
             props[f] = {"type": "boolean"}
+        elif f == "halt_threshold":
+            props[f] = {"type": "number", "minimum": 0.6, "maximum": 0.999}
+        elif f == "ponder_cost":
+            props[f] = {"type": "number", "minimum": 0.0, "maximum": 0.05}
         elif f == "keep_idx":
             props[f] = {"type": "array", "items": {"type": "integer", "minimum": 0}}
         else:

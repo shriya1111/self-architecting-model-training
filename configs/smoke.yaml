@@ -30,6 +30,11 @@ search:
   confirm_top: 2
   mock_results: true
   max_consolidation_tokens: 49152
+  adaptive_validation:
+    - kind: modify
+      parent: root
+      reasoning: smoke test of adaptive recurrence
+      ops: [{op: add_loop, blocks: [block_2, block_3], iterations: 3, share_weights: true, adaptive: true}]
   initial_experiments:
     - kind: modify
       expected_benefit: wider middle MLPs

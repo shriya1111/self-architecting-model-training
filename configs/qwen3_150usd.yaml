@@ -75,13 +75,25 @@ search:
   max_trained_candidates: null  # no candidate cap: the $35 exploration and $4 architect pots decide
   noise_multiplier: 2.0
   retention_tolerance: 0.02
-  max_param_growth: 0.25
-  max_iterations: 4
+  max_param_growth: 0.5       # resource limit only; compute-matched comparisons penalise extra compute
+  max_iterations: 6           # maximum passes for fixed or adaptive loops
   dim_multiple: 64
   confirm_top: 2
   replicate_seeds: 2          # promoted candidates are re-run on 2 more seeds / data windows
   storage_free_gib: 1024
   distill: false
+  # Adaptive recurrence (learned halting) - initial validation, capped at $3 of the exploration pot
+  adaptive_validation:
+    - kind: modify
+      parent: cand_002
+      reasoning: cand_002 loops blocks 12-15 twice with shared weights; letting each token decide how many passes it needs (up to 3) tests whether input-dependent depth helps the loop recover.
+      expected_benefit: easy tokens stop after one pass, hard tokens get up to three
+      ops: [{op: make_loop_adaptive, first_block: block_12, iterations: 3, ponder_cost: 0.001}]
+    - kind: modify
+      parent: root
+      reasoning: a short adaptive loop late in the network, re-injecting its input, tests dynamic depth where representations are most abstract.
+      expected_benefit: extra computation only where tokens need it
+      ops: [{op: add_loop, blocks: [block_20, block_21], iterations: 3, share_weights: true, reinject_input: true, adaptive: true}]
   initial_experiments:
     - kind: modify            # non-uniform MLP widths at ~fixed parameter count
       expected_benefit: move MLP capacity from the first/last layers to the middle

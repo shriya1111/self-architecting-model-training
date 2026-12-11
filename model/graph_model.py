@@ -101,9 +101,18 @@ class GraphModel(nn.Module):
             self.merges[c.to] = Merge(c.merge, len(c.from_), dst, c.init_weights)
 
         self.reinject = nn.ParameterDict()
+        self.halting = nn.ModuleDict()
         for r in spec.recurrence:
             if r.reinject_input:
                 self.reinject[loop_key(r)] = nn.Parameter(torch.zeros(1))
+            if r.adaptive:
+                d = spec.node(r.blocks[-1]).hidden_dim
+                unit = nn.Linear(d, 1)
+                nn.init.zeros_(unit.weight)
+                nn.init.constant_(unit.bias, -10.0)   # ~never halts early: starts as the fixed loop
+                self.halting[loop_key(r)] = unit
+        self.aux_loss = None          # ponder cost of adaptive loops (added to the training loss)
+        self.last_ponder: dict = {}   # mean passes per token, per adaptive loop (telemetry)
 
         src_dim = spec.stream_dim(spec.output.source)
         out_dim = src_dim
@@ -141,6 +150,7 @@ class GraphModel(nn.Module):
                 probe: Optional[Callable] = None, return_hidden: bool = False):
         """probe(node_id, iteration, kind, tensor) receives internal activations."""
         B, T = input_ids.shape
+        self.aux_loss = None
         past = cache.seen_tokens if cache is not None else 0
         positions = torch.arange(past, past + T, device=input_ids.device)
         vals = {"embedding": self.embed(input_ids)}
@@ -170,10 +180,18 @@ class GraphModel(nn.Module):
                 continue
             x_in = self._node_input(loop.blocks[0], vals)
             h = x_in
+            key = loop_key(loop)
+            adaptive = loop.adaptive and key in self.halting
+            if adaptive:
+                Bsz, Tlen = x_in.shape[0], x_in.shape[1]
+                cum = x_in.new_zeros(Bsz, Tlen, dtype=torch.float32)        # accumulated halting mass
+                running = torch.ones(Bsz, Tlen, dtype=torch.bool, device=x_in.device)
+                acc = None
+                ponder = x_in.new_zeros(Bsz, Tlen, dtype=torch.float32)    # N(t): passes taken
+                rem_total = x_in.new_zeros(Bsz, Tlen, dtype=torch.float32)  # R(t): remainder at halt
             for it in range(loop.iterations):
                 if it > 0:
                     h = vals[loop.blocks[-1]]
-                    key = loop_key(loop)
                     if key in self.reinject:
                         h = h + self.reinject[key].to(h.dtype) * x_in
                 for j, b in enumerate(loop.blocks):
@@ -181,6 +199,23 @@ class GraphModel(nn.Module):
                     vals[b] = run(b, it, inp)
                 if probe is not None:
                     probe(loop.blocks[-1], it, "loop_iter_out", vals[loop.blocks[-1]])
+                if adaptive:
+                    out_it = vals[loop.blocks[-1]]
+                    p = torch.sigmoid(self.halting[key](out_it.float()).squeeze(-1))
+                    last = it == loop.iterations - 1
+                    halt_now = running & ((cum + p > loop.halt_threshold) | last)
+                    w = torch.where(halt_now, 1.0 - cum, p) * running.float()   # remainder on halting
+                    ponder = ponder + running.float()
+                    acc = w.unsqueeze(-1) * out_it.float() if acc is None else acc + w.unsqueeze(-1) * out_it.float()
+                    cum = cum + w
+                    rem_total = rem_total + torch.where(halt_now, w, torch.zeros_like(w))
+                    running = running & ~halt_now
+            if adaptive:
+                vals[loop.blocks[-1]] = acc.to(x_in.dtype)
+                cost = (ponder + rem_total).mean()      # ACT ponder cost: N(t) + R(t)
+                self.aux_loss = cost * loop.ponder_cost if self.aux_loss is None else \
+                    self.aux_loss + cost * loop.ponder_cost
+                self.last_ponder[key] = float(ponder.mean().detach())
             done.update(loop.blocks)
 
         h = vals[self.spec.output.source]

@@ -370,6 +370,12 @@ def _run_stages(args, cfg, s):
                 s._save_state()
             else:
                 s.initial_experiments()
+            if cfg["search"].get("adaptive_validation"):
+                s.validate_adaptive(cfg["search"]["adaptive_validation"])
+                if not s.state.get("adaptive_published"):
+                    publish_reports(cfg, s, "after the adaptive-recurrence validation")
+                    s.state["adaptive_published"] = True
+                    s._save_state()
             s.evolve()
             s.log("exploration stage finished; stopping here as approved (confirmation not started)")
             print(json.dumps(publish_reports(cfg, s, "exploration finished"), indent=1))

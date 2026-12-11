@@ -72,10 +72,15 @@ def collect(model: GraphModel, data: TokenStream, n_batches: int = 2, batch_size
         if s["iter_change"]:
             r["iteration_change"] = sum(s["iter_change"]) / len(s["iter_change"])
         report["blocks"][nid] = {k: round(v, 5) for k, v in r.items()}
+    from model.graph_model import loop_key
     for loop in model.spec.recurrence:
         last = report["blocks"].get(loop.blocks[-1], {})
-        report["loops"].append({"blocks": loop.blocks, "iterations": loop.iterations,
-                                "mean_relative_change_per_iteration": last.get("iteration_change")})
+        entry = {"blocks": loop.blocks, "iterations": loop.iterations,
+                 "mean_relative_change_per_iteration": last.get("iteration_change")}
+        if loop.adaptive:
+            entry["adaptive"] = True
+            entry["mean_passes_per_token"] = model.last_ponder.get(loop_key(loop))
+        report["loops"].append(entry)
 
     if with_gradients:
         model.train()
@@ -118,3 +123,48 @@ def compact(report: dict, max_blocks: int = 64) -> dict:
                       "loopchg = relative change of the stream per extra loop iteration",
             "blocks": rows, "loops": (report or {}).get("loops", []),
             "params": (report or {}).get("params"), "flops_per_token_fwd": (report or {}).get("flops_per_token_fwd")}
+
+
+@torch.no_grad()
+def mechanism_activity(model: GraphModel, report: dict) -> dict:
+    """How much each non-standard mechanism actually does in the trained model.
+
+    merge:<dst>:<src>  weight of an extra input relative to the main input
+    loop:<first>       relative change of the stream per extra pass (or extra passes used, if adaptive)
+    block:<id>         residual contribution of the block (attention + MLP)
+    reinject:<first>   magnitude of the loop-input re-injection
+    """
+    from model.graph_model import loop_key
+    act = {}
+    spec = model.spec
+    for c in spec.connections:
+        if len(c.from_) < 2:
+            continue
+        mg = model.merges[c.to]
+        for i, src in enumerate(c.from_[1:], start=1):
+            if c.merge == "weighted":
+                w = mg.weights.detach().float().abs()
+                v = float(w[i] / w[0].clamp_min(1e-6))
+            elif c.merge == "gated":
+                v = float(mg.alpha.detach().float().abs()[i - 1])
+            elif c.merge == "concat":
+                d = spec.stream_dim(c.to)
+                W = mg.proj.weight.detach().float()
+                v = float(W[:, i * d:(i + 1) * d].norm() / W[:, :d].norm().clamp_min(1e-6))
+            else:
+                v = 1.0
+            act[f"merge:{c.to}:{src}"] = round(v, 5)
+    for loop in spec.recurrence:
+        key = loop_key(loop)
+        chg = (report.get("blocks", {}).get(loop.blocks[-1], {}) or {}).get("iteration_change")
+        if loop.adaptive and key in model.last_ponder and loop.iterations > 1:
+            v = (model.last_ponder[key] - 1.0) / (loop.iterations - 1)
+        else:
+            v = chg if chg is not None else 0.0
+        act[f"loop:{loop.blocks[0]}"] = round(float(v), 5)
+        if key in model.reinject:
+            act[f"reinject:{loop.blocks[0]}"] = round(float(model.reinject[key].abs()), 5)
+    for nid, b in (report.get("blocks") or {}).items():
+        contrib = (b.get("attn_contribution") or 0.0) + (b.get("mlp_contribution") or 0.0)
+        act[f"block:{nid}"] = round(float(contrib), 5)
+    return act

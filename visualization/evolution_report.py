@@ -456,7 +456,14 @@ def collect(archive: Archive) -> list[dict]:
             fv = c.inference_flops_per_token / parent.inference_flops_per_token
         gap, point = latest_gap(c)
         nv = c.evaluations.get("novelty") or {}
+        cu = c.evaluations.get("cumulative") or {}
+        cu_last = cu.get("C") or cu.get("B") or {}
         rows.append({"id": c.id, "status": c.status, "gap": gap, "point": point,
+                     "cum_vs_original": cu_last.get("vs_original"),
+                     "cum_rel_compute": cu_last.get("relative_loss_change_matched_compute"),
+                     "targets": ", ".join(t for t, k in (("loss -5%", "meets_loss_target"),
+                                                         ("compute -20%", "meets_compute_target"))
+                                          if cu_last.get(k)) or "—",
                      "role": c.evaluations.get("role", "—"), "novelty": nv.get("novelty_vs_root"),
                      "mechanisms": ", ".join(nv.get("mechanisms", [])),
                      "depth": (c.evaluations.get("depth") or {}).get("generations"),
@@ -506,6 +513,26 @@ def candidate_card(archive: Archive, c: Candidate, md: bool = False) -> str:
         rows.append(("Measured on GPU", f"{b['tokens_per_s']:,.0f} inference tokens/s, {mem}"))
     if ev.get("healing_check"):
         rows.append(("Healing check", ev["healing_check"]))
+    nvd = ev.get("novelty") or {}
+    if nvd:
+        rows.append(("Novelty", f"{nvd.get('novelty_vs_root', 0):.3f} vs original (mechanisms {nvd.get('feature_distance')}, "
+                                f"topology {nvd.get('topology_distance')}; "
+                                f"{'active mechanisms only' if nvd.get('activity_aware') else 'structural, before training'})"))
+    dep = ev.get("depth") or {}
+    if dep:
+        rows.append(("Lineage depth", f"{dep.get('generations')} generations, {dep.get('accumulated_changes')} accumulated changes"))
+    cu = (ev.get("cumulative") or {})
+    cul = cu.get("C") or cu.get("B")
+    if cul:
+        rows.append(("Cumulative", f"vs original {cul['vs_original']:+.4f}; vs unchanged model on the lineage's compute "
+                                   f"{cul['vs_cumulative_baseline_matched_compute']:+.4f} "
+                                   f"({100 * cul['relative_loss_change_matched_compute']:+.2f}%); inference FLOPs "
+                                   f"{100 * (cul['inference_flops_vs_original'] - 1):+.1f}% vs original"))
+    act = ev.get("activity") or {}
+    if act:
+        live = [f"{k}={v:.2f}" for k, v in act.items() if not k.startswith("block:")]
+        if live:
+            rows.append(("Mechanism activity", ", ".join(live)))
     if md:
         out = [f"#### {c.id}", "", f"![architecture of {c.id}](charts/arch_{c.id}.svg)", "",
                "**Changes the architect made:**", ""]
@@ -619,13 +646,18 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
         md.append(f"- **{title}:** {', '.join(ids) if ids else 'none yet'}")
     md += [f"- **Pareto frontier** (gap, FLOPs, novelty): {', '.join(state.get('pareto', [])) or 'not computed yet'}", ""]
     md += ["## Candidates", "",
-           "| Candidate | Changes | Mechanisms | Novelty | Depth | FLOPs vs parent | Gap B | Gap C | Role |",
-           "|---|---|---|---|---|---|---|---|---|"]
+           "Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchanged model trained on the "
+           "lineage's whole compute. Targets: ≥5% lower loss at matched compute, or ≥20% less inference compute at "
+           "comparable quality (research targets, not acceptance thresholds).", "",
+           "| Candidate | Changes | Mechanisms (active) | Novelty | Depth | FLOPs vs parent | Gap B | Gap C | "
+           "Cumulative vs original | Cumulative vs baseline (matched compute) | Targets met | Role |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         nov = "—" if r["novelty"] is None else f"{r['novelty']:.2f}"
+        rel = "—" if r["cum_rel_compute"] is None else f"{100 * r['cum_rel_compute']:+.2f}%"
         md.append(f"| {r['id']} | {mdc(r['changes'])} | {mdc(r['mechanisms']) or '—'} | {nov} | "
                   f"{r['depth'] if r['depth'] is not None else '—'} | {r['flops_pct']:.1f}% | {f4(r['gap_B'])} | "
-                  f"{f4(r['gap_C'])} | {r['role']} |")
+                  f"{f4(r['gap_C'])} | {f4(r['cum_vs_original'])} | {rel} | {r['targets']} | {r['role']} |")
     md += ["", "## Architect calls", ""]
     if not acts:
         md.append("No architect calls yet.")
@@ -677,7 +709,9 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
                     f"<td>{'—' if r['novelty'] is None else format(r['novelty'], '.2f')}</td>"
                     f"<td>{'—' if r['depth'] is None else r['depth']}</td>"
                     f"<td>{r['flops_pct']:.1f}%</td><td>{f4(r['gap_B'])}</td><td>{f4(r['gap_C'])}</td>"
-                    f"<td>{esc(r['role'])}</td></tr>" for r in rows)
+                    f"<td>{f4(r['cum_vs_original'])}</td>"
+                    f"<td>{'—' if r['cum_rel_compute'] is None else format(100 * r['cum_rel_compute'], '+.2f') + '%'}</td>"
+                    f"<td>{esc(r['targets'])}</td><td>{esc(r['role'])}</td></tr>" for r in rows)
     page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>What the architect did</title><style>
 .viz-root{{color-scheme:light;{css_vars(0)}}}
 @media (prefers-color-scheme: dark){{:root:where(:not([data-theme="light"])) .viz-root{{color-scheme:dark;{css_vars(1)}}}}}
@@ -712,7 +746,7 @@ Pareto frontier: {esc(', '.join(state.get('pareto', [])) or 'not computed yet')}
 <h2>The original architecture</h2>
 <p class='muted'>Bar height = MLP neurons per block; dot = the block has attention. Each candidate card below shows
 its own diagram with changed blocks in blue and new blocks in orange.</p>{live['arch_root']}
-<h2>Candidates</h2><table><tr><th>Candidate</th><th>Changes</th><th>Mechanisms</th><th>Novelty</th><th>Depth</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Role</th></tr>{table}</table>
+<h2>Candidates</h2><p class='muted'>Targets (research goals, not acceptance thresholds): ≥5% lower loss at matched compute, or ≥20% less inference compute at comparable quality, against the unchanged model trained on the lineage's whole compute.</p><table><tr><th>Candidate</th><th>Changes</th><th>Mechanisms (active)</th><th>Novelty</th><th>Depth</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Cumulative vs original</th><th>vs baseline (compute)</th><th>Targets</th><th>Role</th></tr>{table}</table>
 <h2>Budget by pot</h2>{live['budget']}
 <h2>Architect calls</h2>{''.join(act_html) or '<p class=muted>No architect calls yet.</p>'}
 <h2>Candidate details</h2>{cards}

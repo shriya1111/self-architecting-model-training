@@ -84,6 +84,7 @@ CATEGORY_OF_OP = {
     "set_mlp_width": "width", "redistribute_mlp": "width", "set_hidden_dim": "heterogeneous width",
     "insert_block": "depth", "remove_block": "depth", "duplicate_block": "depth", "swap_blocks": "depth",
     "add_loop": "recurrence", "set_loop_iterations": "recurrence", "remove_loop": "recurrence",
+    "make_loop_adaptive": "dynamic computation",
     "share_weights": "weight sharing", "unshare_weights": "weight sharing",
     "add_skip": "connectivity", "remove_input": "connectivity", "add_parallel_branch": "branching",
     "untie_embeddings": "other", "new_graph": "new graph", "crossover": "crossover",

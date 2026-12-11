@@ -48,8 +48,15 @@ Rules:
   same tokens, and also against a control given the same training compute, and against the
   original model; knowledge retention must not regress. Bigger or more compute is not
   automatically better. NO_CHANGE is a valid answer.
-- Resource limits: widths multiples of 64; loops at most {max_iter} iterations; total parameters at
-  most {max_growth:.0%} above the original model.
+- Dynamic computation is available: add_loop(adaptive=true) or make_loop_adaptive lets each token
+  learn how many passes to take (learned halting with a small ponder cost).
+- Research targets (goals, not hard thresholds), measured cumulatively against the unchanged model
+  trained on the same total compute: at least 5% lower loss at matched compute, or at least 20% less
+  inference compute at comparable quality.
+- Resource limits only: widths multiples of 64; loops at most {max_iter} passes; total parameters at
+  most {max_growth:.0%} above the original model. Nothing else restricts the structure.
+- Novelty only counts structure that is actually used after training: an extra input whose merge
+  weight stays near zero, or a loop whose extra passes change nothing, earns no novelty.
 - The research goal is the MOST UNCONVENTIONAL architecture that still beats the control: you are
   optimising for both structural novelty and performance. Follow "objective" for the branch you are
   working on (performance or exploratory). A proposal may combine several interacting operations.

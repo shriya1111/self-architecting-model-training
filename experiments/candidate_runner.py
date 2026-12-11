@@ -279,6 +279,8 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
         if job.get("telemetry"):
             out["telemetry"] = collect(model, streams["select"], device=env.device,
                                        seq_len=min(256, env.eval["seq_len"]))
+            from telemetry.collect import mechanism_activity
+            out["activity"] = mechanism_activity(model, out["telemetry"])
         if job.get("benchmarks") and env.bench_dir and env.tokenizer and Path(env.bench_dir).exists():
             from transformers import AutoTokenizer
             from evaluation.benchmarks import run_suite

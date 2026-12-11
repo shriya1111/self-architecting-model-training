@@ -113,6 +113,8 @@ def train_tokens(model: GraphModel, data: TokenStream, n_tokens: int, offset: in
             h = model(x, return_hidden=True)
             W = output_weight(model)
             loss = chunked_ce(h, W.to(h.dtype), y, cfg.ce_chunk)
+            if model.aux_loss is not None:      # ponder cost of adaptive loops
+                loss = loss + model.aux_loss
             if teacher is not None and cfg.distill_alpha > 0:
                 with torch.no_grad():
                     t_logits = teacher(x).float()

@@ -167,3 +167,37 @@ def test_flops_count_loops():
     assert loop.params == base.params
     assert loop.flops_per_token_fwd > base.flops_per_token_fwd
     assert loop.effective_depth == base.effective_depth + 4
+
+
+def test_adaptive_loop_halting_cache_and_gradients(ids):
+    """Adaptive recurrence: near-identical to the fixed loop at insertion, causal, KV-cache safe,
+    trainable halting, and a ponder cost that is exposed for the trainer."""
+    from migration import layer_migration as L
+    m = tiny_model()
+    sd = m.state_dict()
+    fixed = L.add_loop(m.spec, sd, ["block_1", "block_2"], 3)
+    ada = L.make_loop_adaptive(fixed.spec, fixed.state_dict, "block_1")
+    mf, ma = GraphModel(fixed.spec), GraphModel(ada.spec)
+    mf.load_state_dict(fixed.state_dict); ma.load_state_dict(ada.state_dict)
+    mf.eval(); ma.eval()
+    with torch.no_grad():
+        assert (mf(ids) - ma(ids)).abs().max() < 1e-3          # starts as the fixed loop
+    assert ma.num_params() == estimate(ada.spec).params
+    # make halting active, then check causality, cache equivalence and gradients
+    with torch.no_grad():
+        unit = ma.halting["loop_block_1"]
+        unit.weight.normal_(0, 0.05); unit.bias.fill_(0.0)
+        a = ma(ids); ids2 = ids.clone(); ids2[:, 12:] = (ids2[:, 12:] + 5) % 256
+        b = ma(ids2)
+    assert torch.allclose(a[:, :12], b[:, :12], atol=1e-5)
+    assert 1.0 <= ma.last_ponder["loop_block_1"] <= 3.0
+    with torch.no_grad():
+        full = ma(ids[:1]); cache = KVCache()
+        pre = ma(ids[:1, :10], cache)
+        step = torch.cat([ma(ids[:1, i:i + 1], cache) for i in range(10, 24)], 1)
+    assert torch.allclose(full[:, 10:], step, atol=1e-4)
+    ma.train()
+    out = ma(ids)
+    loss = out.float().pow(2).mean() + ma.aux_loss
+    loss.backward()
+    assert ma.halting["loop_block_1"].weight.grad is not None and ma.aux_loss.item() > 0

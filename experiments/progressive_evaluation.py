@@ -63,6 +63,9 @@ class SearchConfig:
     min_exploratory_novelty: float = 0.10  # an exploratory parent must differ from the original this much
     stall_cycles: int = 4                  # stop after this many cycles with no new winner or exploratory parent
     capability_limits: dict = field(default_factory=lambda: {"arc_easy": 200, "hellaswag": 200})
+    target_loss_reduction: float = 0.05    # research target: >= 5% lower loss at matched compute
+    target_compute_reduction: float = 0.20  # or >= 20% less inference compute at comparable quality
+    tag_caps: dict = field(default_factory=lambda: {"adaptive_validation": 3.0})
     bench: bool = True                     # measure inference throughput and peak memory on the GPU
     replicate_window: int = 100_000_000    # token distance between replicate data windows
     storage_free_gib: float = 1024.0       # Modal includes 1 TiB of volume storage per month
@@ -70,6 +73,7 @@ class SearchConfig:
     seed: int = 0
     mock_results: bool = False             # True for CPU smoke runs: results are not experimental
     initial_experiments: list = field(default_factory=list)  # Stage 2 proposals (dicts)
+    adaptive_validation: list = field(default_factory=list)  # proposals for the capped adaptive-loop check
 
 
 class DataMismatchError(RuntimeError):
@@ -106,6 +110,7 @@ class Search:
         self.deadline: Optional[float] = None   # wall-clock time at which the CLI pauses (jobs keep running)
         self.startup_allowance_s = 180.0          # billed container start-up when reattaching
         self.on_cycle_end = None                  # callback(cycle) - e.g. publish the reports
+        self.spend_tag: Optional[str] = None      # sub-budget tag for jobs (see SearchConfig.tag_caps)
         self.rng = random.Random(cfg.seed)
         self.state_path = self.dir / "search_state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
@@ -170,10 +175,16 @@ class Search:
             return rec["out"]
         if rec and rec["status"] == "failed":
             raise JobError(f"job {jid} already failed: {rec.get('error')}")
+        tag = self.spend_tag
         if rec is None:
             gpu = gpu or self.gpu
             cm = self.cpu_cm if gpu == "cpu" else self.cost_models[gpu]
             job["gpu"] = gpu
+            if tag and tag in self.cfg.tag_caps:
+                spent = self.state.setdefault("tag_spend", {}).get(tag, 0.0)
+                if spent + max_cost > self.cfg.tag_caps[tag] + 1e-9:
+                    raise BudgetError(f"{tag}: ${spent:.2f} spent of its ${self.cfg.tag_caps[tag]:.2f} cap; "
+                                      f"job {jid} needs up to ${max_cost:.2f}")
             res = self.ledger.reserve(pot, jid, max_cost, cm.rate_per_hour)
             job["max_runtime_s"] = res.max_runtime_s
             try:
@@ -183,7 +194,7 @@ class Search:
                 self.log(f"job {jid} could not be launched: {e}")
                 raise
             rec = {"status": "running", "call_id": call_id, "reservation": res.id, "gpu": gpu, "pot": pot,
-                   "started": time.time(), "max_runtime_s": res.max_runtime_s}
+                   "started": time.time(), "max_runtime_s": res.max_runtime_s, "tag": tag}
             journal[jid] = rec
             self._save_state()
         cm = self.cpu_cm if rec["gpu"] == "cpu" else self.cost_models[rec["gpu"]]
@@ -215,6 +226,10 @@ class Search:
         cost = cm.cost(elapsed + idle)
         self.ledger.settle(rec["reservation"], sum(cost.values()), cost)
         out["cost"] = sum(cost.values())
+        if rec.get("tag") or tag:
+            t = rec.get("tag") or tag
+            ts = self.state.setdefault("tag_spend", {})
+            ts[t] = ts.get(t, 0.0) + out["cost"]
         out["wall_s"] = elapsed
         rec.update(status="done", out=out, cost=out["cost"])
         if out.get("ckpt_bytes") and job.get("out_ckpt"):
@@ -548,6 +563,10 @@ class Search:
             c.evaluations["peak_train_mem_gb"] = out.get("peak_mem_gb")
         c.evaluations["train_flops_per_token"] = out.get("train_flops_per_token")
         self.record_comparisons(c, "B", b_eval, self.cfg.t1_tokens)
+        if out.get("activity") is not None:
+            c.evaluations["activity"] = out["activity"]
+            self.record_novelty(c, out["activity"])
+        self.record_cumulative(c, "B", b_eval)
         c.status = "trained"
         self.archive.put(c, "t1_done")
         self.log(f"{c.id} T1: gap A {c.points['A'].gap:+.4f}, gap B {c.points['B'].gap:+.4f}")
@@ -583,6 +602,10 @@ class Search:
                                   control=self.pm(ctl.evaluations[f"tokens_{upto}"], upto, run_id=ctl.id),
                                   control_id=ctl.id, status="measured")
         self.record_comparisons(c, "C", e, upto)
+        if out.get("activity") is not None:
+            c.evaluations["activity"] = out["activity"]
+            self.record_novelty(c, out["activity"])
+        self.record_cumulative(c, "C", e)
         self.archive.put(c, "t2_done")
         self.log(f"{c.id} T2: gap C {c.points['C'].gap:+.4f}")
         return c
@@ -649,12 +672,17 @@ class Search:
                  f"{c.evaluations['diagnosis']['explanation']}")
         return c
 
-    def record_novelty(self, c: Candidate) -> None:
+    def record_novelty(self, c: Candidate, activity: Optional[dict] = None) -> None:
+        """Structural novelty; once trained, only ACTIVE mechanisms count (activity-aware)."""
         from evolution.novelty import score as novelty_score
         root = ArchitectureSpec.from_dict(self.archive.get("root").spec)
         others = [ArchitectureSpec.from_dict(o.spec) for o in self.archive.all()
                   if o.id not in (c.id, "root") and o.parent_ids and o.status not in ("control", "rejected_t0")]
-        c.evaluations["novelty"] = novelty_score(ArchitectureSpec.from_dict(c.spec), root, others)
+        activity = activity if activity is not None else c.evaluations.get("activity")
+        nv = novelty_score(ArchitectureSpec.from_dict(c.spec), root, others, activity)
+        if activity is not None and "novelty" in c.evaluations and not c.evaluations["novelty"].get("activity_aware"):
+            nv["structural_novelty_before_training"] = c.evaluations["novelty"]["novelty_vs_root"]
+        c.evaluations["novelty"] = nv
         chain = ancestors(self.archive, c.parent_ids[0]) if c.parent_ids else []
         c.evaluations["depth"] = {"generations": len(chain),
                                   "accumulated_changes": len(c.modifications) +
@@ -770,6 +798,44 @@ class Search:
             "gap_val_loss": cand_eval["val_loss"] - ctl["val_loss"],
             "gap_retention_loss": cand_eval["retention_loss"] - ctl.get("retention_loss", float("nan"))}
 
+    def record_cumulative(self, c: Candidate, point: str, cand_eval: dict) -> None:
+        """Against the ORIGINAL model and an unchanged model trained on the whole lineage's budget.
+
+        The cumulative baseline is the original Qwen3 trained (unchanged) on the same token
+        stream for as many tokens as the lineage used (matched tokens), or for as many tokens as
+        the lineage's training FLOPs would buy it (matched compute)."""
+        root = self.archive.get("root")
+        root_m = self.current_metrics("root")
+        lineage = ancestors(self.archive, c.parent_ids[0])
+        cum_tokens = int(sum(a.tokens_trained for a in lineage) + c.tokens_trained)
+        cum_flops = sum(a.flops_trained for a in lineage) + c.flops_trained
+        root_fpt = self.state.get("root_flops_train") or 1.0
+        matched_compute_tokens = max(1, int(round(cum_flops / root_fpt)))
+        base_tok, interp_t = self.ctl_loss_at("root", cum_tokens)
+        base_cmp, interp_c = self.ctl_loss_at("root", matched_compute_tokens)
+        v = cand_eval["val_loss"]
+        rel_cmp = (v - base_cmp["val_loss"]) / base_cmp["val_loss"]
+        flops_ratio = (c.inference_flops_per_token or 1.0) / (root.inference_flops_per_token or 1.0)
+        measured = (c.evaluations.get("measured_efficiency") or {}).get("inference_speedup")
+        thr = self.state.get("threshold") or 0.0
+        entry = {
+            "cumulative_tokens": cum_tokens, "cumulative_train_flops": cum_flops,
+            "vs_original": v - root_m["val_loss"],
+            "vs_cumulative_baseline_matched_tokens": v - base_tok["val_loss"],
+            "vs_cumulative_baseline_matched_compute": v - base_cmp["val_loss"],
+            "relative_loss_change_matched_compute": rel_cmp,
+            "baseline_interpolated": interp_t or interp_c,
+            "inference_flops_vs_original": flops_ratio,
+            "meets_loss_target": rel_cmp <= -self.cfg.target_loss_reduction,
+            "meets_compute_target": (flops_ratio <= 1 - self.cfg.target_compute_reduction
+                                     and (v - base_cmp["val_loss"]) <= thr
+                                     and (measured is None or measured >= 1.0)),
+        }
+        c.evaluations.setdefault("cumulative", {})[point] = entry
+        if entry["meets_loss_target"] or entry["meets_compute_target"]:
+            self.log(f"{c.id} meets a research target at {point}: "
+                     f"{100 * rel_cmp:+.1f}% loss at matched compute, {100 * (flops_ratio - 1):+.1f}% inference FLOPs")
+
     def replicate(self, c: Candidate) -> Candidate:
         """Re-run a promoted change with other seeds on other data windows, each against its own
         control on the same window. A change counts as validated only if every seed beats its
@@ -848,6 +914,46 @@ class Search:
         thr = self.state.get("threshold") or 0.0
         out = [l for l in (lesson_line(c, thr) for c in self.archive.all()) if l]
         return out[-25:]
+
+    def validate_adaptive(self, proposals: list[dict]) -> dict:
+        """Initial validation of adaptive recurrence, capped at tag_caps['adaptive_validation'].
+
+        Each proposal is a normal candidate (same T0/T1/T2, controls, diagnosis) in its own
+        exploratory branch 'adaptive'; spending stops at the cap even mid-way."""
+        st = self.state.setdefault("adaptive_validation", {"done": False, "candidates": []})
+        if st["done"]:
+            return st
+        self.state["branches"].setdefault("adaptive", {"active": True, "best": "root", "stale": 0,
+                                                       "kind": "exploratory", "seed_parent": "root"})
+        self.spend_tag = "adaptive_validation"
+        try:
+            for p in proposals:
+                prop = Proposal.model_validate(p)
+                c = self.t0(prop, "adaptive", self.archive.get(prop.parent).generation + 1)
+                if c is None:
+                    continue
+                if c.id not in st["candidates"]:
+                    st["candidates"].append(c.id)
+                    self._save_state()
+                try:
+                    c = self.evaluate_candidate(c, promote_best=True)
+                except BudgetError as e:
+                    self.log(f"adaptive validation stopped at its cap: {e}")
+                    c = self.archive.get(c.id)
+                    if c.status in ("proposed", "training", "trained"):
+                        c.status = "rejected"
+                        c.status_reason = (c.status_reason or "") + "; adaptive-validation $3 cap reached"
+                        c.evaluations["diagnosis"] = diagnose(c, self.state.get("threshold") or 0.0)
+                        self.archive.put(c, "cap")
+                    break
+                self.branch_improved("adaptive", c)
+        finally:
+            self.spend_tag = None
+        st["done"] = True
+        st["spent"] = self.state.get("tag_spend", {}).get("adaptive_validation", 0.0)
+        self.log(f"adaptive validation finished: {st['candidates']} for ${st['spent']:.2f}")
+        self._save_state()
+        return st
 
     def assign_branch_kinds(self) -> None:
         """Performance branches are judged on loss; exploratory ones on novelty and recovery."""
