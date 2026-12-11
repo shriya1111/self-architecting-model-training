@@ -1,8 +1,12 @@
 # What the architect did
 
-Generated 2026-12-11 00:17 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-11 01:22 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $3.50 of $150.
+Spent $6.12 of $150.
+
+## Novelty versus performance (Pareto frontier marked)
+
+![Novelty versus performance (Pareto frontier marked)](charts/novelty.svg)
 
 ## Quality versus compute
 
@@ -55,10 +59,12 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 | cand_007 | change the residual width of block_17, block_18, block_19 to 1280 | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_008 | remove block block_15; add a parallel mlp-only branch block_15a from block_14 into block_15, MLP 1536 (starts with zero weight) | — | — | — | 100.0% | — | — | — | — | — | — |
 | cand_009 | set the MLP of block_12 to 2560 neurons; set the MLP of block_13 to 2560 neurons | — | — | — | 99.1% | — | — | — | — | — | — |
-| cand_010 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_2 -> 2560, block_3 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
+| cand_010 | set MLP widths: block_0 -> 2560, block_1 -> 2560, block_10 -> 3584, block_11 -> 3584, block_12 -> 3584, block_13 -> 3584, block_14 -> 3584, block_15 -> 3584, block_16 -> 3584, block_17 -> 3584, block_2 -> 2560, block_24 -> 2560, block_25 -> 2560, block_26 -> 2560, block_27 -> 2560, block_3 -> 2560 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 | cand_011 | insert a new transformer block block_13b after block_13 (starts as identity) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 | cand_012 | run block_12 -> block_13 -> block_14 -> block_15 up to 2 times (shared weights, re-injecting the loop input) | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
 | cand_013 | change the residual width of block_10, block_11, block_12, block_13, block_14, block_15, block_16, block_17 to 1280 | — | 0.00 | 1 | 100.0% | — | — | — | — | — | — |
+| cand_014 | make the loop starting at block_12 adaptive: each token learns how many passes to use (up to 3 passes) | recurrence, adaptive halting | 0.30 | 2 | 109.8% | +0.0565 | — | +0.0721 | +3.68% | — | rejected |
+| cand_015 | run block_20 -> block_21 up to 3 times (shared weights, re-injecting the loop input, adaptive halting) | recurrence, adaptive halting | 0.25 | 1 | 110.9% | +0.1653 | — | +0.1527 | +6.94% | — | — |
 
 ## Architect calls
 
@@ -300,4 +306,74 @@ type
 |---|---|---|---|---|---|
 | A: right after the change | not reached | | | | |
 | B: after short healing | not reached | | | | |
+| C: after extended training | not reached | | | | |
+
+#### cand_014
+
+![architecture of cand_014](charts/arch_cand_014.svg)
+
+**Changes the architect made:**
+
+- make the loop starting at block_12 adaptive: each token learns how many passes to use (up to 3 passes)
+
+**Exact structural difference from the parent:**
+
+- loop over block_12 -> block_13 -> block_14 -> block_15: 2 -> 3 iterations
+
+| | |
+|---|---|
+| Parent | cand_002 |
+| Status | rejected — knowledge retention below tolerance at B |
+| Weight migration | approximate |
+| Parameters | 596,050,946 (+0.0% vs original) |
+| Inference FLOPs/token | 1.595 G (+9.8% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 26,609 tokens/s |
+| Cost | $0.153 |
+| Why | architecture_worse (architecture): started +0.0994 behind and stopped catching up (+0.0565): the structure (or its transplant) is not recovering |
+| Measured on GPU | 123,014 inference tokens/s, 4.6 GB peak |
+| Novelty | 0.300 vs original (mechanisms 0.2708, topology 0.3284; active mechanisms only) |
+| Lineage depth | 2 generations, 2 accumulated changes |
+| Cumulative | vs original +0.0721; vs unchanged model on the lineage's compute +0.0877 (+3.68%); inference FLOPs +21.8% vs original |
+| Mechanism activity | loop:block_12=1.00, reinject:block_12=0.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.5234 | 2.4240 | +0.0994 | — | — |
+| B: after short healing | 2.4711 | 2.4146 | +0.0565 | +0.0565 | +0.0721 |
+| C: after extended training | not reached | | | | |
+
+#### cand_015
+
+![architecture of cand_015](charts/arch_cand_015.svg)
+
+**Changes the architect made:**
+
+- run block_20 -> block_21 up to 3 times (shared weights, re-injecting the loop input, adaptive halting)
+
+**Exact structural difference from the parent:**
+
+- new loop over block_20 -> block_21 x3 (shared weights, input re-injected)
+
+| | |
+|---|---|
+| Parent | root |
+| Status | failed — T2 job failed: job cand_015/T2 failed: job exceeded its runtime allowance: Task's current input in-01M9J5NC6XA8TCBPNMJ0BN9VBY:1796979994865-0 hit its timeout of 939s |
+| Weight migration | approximate |
+| Parameters | 596,050,946 (+0.0% vs original) |
+| Inference FLOPs/token | 1.452 G (+10.9% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 28,882 tokens/s |
+| Cost | $0.120 |
+| Measured on GPU | 137,627 inference tokens/s, 4.6 GB peak |
+| Healing check | transplant cost +0.4000 at A, recovered to +0.1653 at B: extended to C before judging the architecture |
+| Novelty | 0.246 vs original (mechanisms 0.2708, topology 0.2222; active mechanisms only) |
+| Lineage depth | 1 generations, 1 accumulated changes |
+| Cumulative | vs original +0.1527; vs unchanged model on the lineage's compute +0.1655 (+6.94%); inference FLOPs +10.9% vs original |
+| Mechanism activity | loop:block_20=1.00, reinject:block_20=0.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.7989 | 2.3989 | +0.4000 | — | — |
+| B: after short healing | 2.5517 | 2.3864 | +0.1653 | +0.1655 | +0.1527 |
 | C: after extended training | not reached | | | | |
