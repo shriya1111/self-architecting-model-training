@@ -114,4 +114,6 @@ def lesson_line(c: Candidate, thr: float) -> Optional[str]:
         return None
     d = c.evaluations.get("diagnosis") or diagnose(c, thr)
     ops = ", ".join(m.get("op", "?") for m in c.modifications)
-    return f"{c.id} [{ops}] -> {d['category']} ({d.get('stage')}): {d['explanation']}"
+    h = c.evaluations.get("hypothesis") or {}
+    tail = f" | hypothesis {h['reasoning_supported']}: {h.get('summary', '')}" if h.get("reasoning_supported") else ""
+    return f"{c.id} [{ops}] -> {d['category']} ({d.get('stage')}): {d['explanation']}{tail}"

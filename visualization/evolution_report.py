@@ -500,6 +500,7 @@ def candidate_card(archive: Archive, c: Candidate, md: bool = False) -> str:
         cmg = (cm.get(p) or {}).get("gap_val_loss")
         vro = (vr.get(p) or {}).get("val_loss")
         loss_rows.append((name, cand, ctl, c.points[p].gap, cmg, vro, c.points[p].status))
+    rows += hypothesis_lines(c.proposal or {}, c)
     diag = ev.get("diagnosis") or {}
     if diag:
         rows.append(("Why", f"{diag.get('category')} ({diag.get('stage')}): {diag.get('explanation')}"))
@@ -582,6 +583,34 @@ def actions(archive: Archive, log: list[dict]) -> list[dict]:
         out.append({"n": i, "time": e.get("time"), "parent": e["parent"], "cost": e.get("cost", 0.0),
                     "seconds": e.get("seconds"), "observations": parsed.get("observations"), "proposals": props})
     return out
+
+
+def hypothesis_lines(p: dict, c: Optional[Candidate]) -> list[tuple[str, str]]:
+    """Observed evidence (checked), why, how, prediction and verdict, as (label, text) rows."""
+    h = (c.evaluations.get("hypothesis") if c is not None else None) or {}
+    rows = []
+    ev = h.get("observed") or [dict(e, check="unchecked") for e in (p.get("evidence") or []) if isinstance(e, dict)]
+    if ev:
+        def one(e):
+            act = e.get("actual")
+            chk = e.get("check", "unchecked")
+            extra = f" (true value {act:.4g})" if chk == "mismatch" and isinstance(act, (int, float)) else ""
+            note = f" — {e['note']}" if e.get("note") else ""
+            return f"{e.get('node')} {e.get('metric')} = {e.get('value')} [{chk}{extra}]{note}"
+        rows.append(("Observed", "; ".join(one(e) for e in ev)))
+    if p.get("hypothesis"):
+        rows.append(("Why it should help", p["hypothesis"]))
+    if p.get("mechanism"):
+        rows.append(("How the operation implements it", p["mechanism"]))
+    pr = p.get("prediction")
+    if isinstance(pr, dict) and pr.get("metric"):
+        rows.append(("Prediction", f"{pr['metric']} {pr.get('comparison', '<')} {pr.get('threshold')}; "
+                                   f"validates if: {pr.get('validates_if', '')}; "
+                                   f"invalidates if: {pr.get('invalidates_if', '')}"))
+    if h:
+        rows.append(("Do the results support the reasoning?", f"{h.get('reasoning_supported', 'untested')} — "
+                                                              f"{h.get('summary', '')}"))
+    return rows
 
 
 def outcome_text(c: Optional[Candidate]) -> str:
@@ -675,6 +704,7 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
                     md.append(f"- *{label}:* {p[key]}")
             if p.get("predicted_val_loss_delta") is not None:
                 md.append(f"- *Predicted gap at B:* {p['predicted_val_loss_delta']:+.4f}")
+            md += [f"- *{lab}:* {txt}" for lab, txt in hypothesis_lines(p, pr["candidate"])]
             md += [f"- **Outcome:** {outcome_text(pr['candidate'])}", ""]
     md += ["## Candidate details", ""] + [candidate_card(archive, c, md=True) for c in trained]
     (out / "architect_actions.md").write_text("\n".join(md))
@@ -699,6 +729,7 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
             meta = "".join(f"<p><i>{lab}:</i> {esc(p[k])}</p>" for k, lab in
                            (("reasoning", "Reasoning"), ("expected_benefit", "Expected benefit"), ("risks", "Risks"),
                             ("estimated_compute", "Estimated compute")) if p.get(k))
+            meta += "".join(f"<p><i>{esc(lab)}:</i> {esc(txt)}</p>" for lab, txt in hypothesis_lines(p, pr["candidate"]))
             ps.append(f"<div class='prop'><b>Proposal {j}</b> ({esc(p.get('kind'))})<ul>{ops}</ul>{meta}"
                       f"<p><b>Outcome:</b> {esc(outcome_text(pr['candidate']))}</p></div>")
         obs = f"<p><b>Observations:</b> {esc(a['observations'])}</p>" if a["observations"] else ""

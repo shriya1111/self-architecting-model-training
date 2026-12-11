@@ -35,6 +35,10 @@ class Proposal(BaseModel):
     migration_strategy: str = ""
     predicted_val_loss_delta: Optional[float] = None  # vs control at point B (negative = better)
     reasoning: str = ""                                # the architect's own explanation
+    evidence: list[dict] = Field(default_factory=list)  # observed numbers: node, metric, value, note
+    hypothesis: str = ""                               # why the change should help
+    mechanism: str = ""                                # how the operations implement it
+    prediction: Optional[dict] = None                  # metric, comparison, threshold, validates/invalidates_if
     normalization_notes: list[str] = Field(default_factory=list)  # aliases mapped before validation
 
 

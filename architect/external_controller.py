@@ -84,6 +84,8 @@ Return ONLY a JSON object:
   "migration_strategy": "...",
   "predicted_val_loss_delta": <float, predicted point-B gap vs control>}}
 
+{hypothesis_rules}
+
 new_spec is written compactly, never as a full dump of the parent:
   {{"nodes": [{{"id": "block_0"}}, {{"id": "x1", "type": "mlp", "like": "block_3", "intermediate_dim": 2048}}, ...],
     "connections": [...only if the graph is not a plain chain in node order...],
@@ -138,6 +140,7 @@ def archive_summary(archive: Archive, limit: int = 30) -> list[dict]:
             "retention_B": c.points["B"].candidate.retention if c.points["B"].candidate else None,
             "params": c.params, "inference_flops_per_token": c.inference_flops_per_token,
             "predicted_gap_B": (c.proposal or {}).get("predicted_val_loss_delta"),
+            "hypothesis_verdict": (c.evaluations.get("hypothesis") or {}).get("summary"),
             "vs_original_model": c.evaluations.get("vs_root"),
             "compute_matched_gap": {p: v.get("gap_val_loss")
                                     for p, v in (c.evaluations.get("compute_matched") or {}).items()},
@@ -174,7 +177,8 @@ class ModalArchitect:
         self.log: list[dict] = []
 
     def build_messages(self, parent: Candidate, archive: Archive, telemetry: dict, context: dict, n: int):
-        sys_prompt = SYSTEM_PROMPT.format(max_iter=context.get("max_iterations", 4),
+        from evolution.hypothesis import prompt_text
+        sys_prompt = SYSTEM_PROMPT.format(hypothesis_rules=prompt_text(), max_iter=context.get("max_iterations", 4),
                                           max_growth=context.get("max_param_growth", 0.25))
         user = {
             "task": f"Propose {n} candidate(s) for parent {parent.id} (branch {parent.branch}).",

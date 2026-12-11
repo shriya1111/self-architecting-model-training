@@ -57,6 +57,9 @@ def op_schema(name: str, spec: ArchitectureSpec, max_iterations: int = 4) -> dic
             "required": ["op", *req], "additionalProperties": False}
 
 
+from evolution.hypothesis import evidence_schema, prediction_schema  # noqa: E402
+
+
 def proposal_schema(spec: ArchitectureSpec, parent_id: str, n: int, crossover_ids: list[str],
                     max_iterations: int = 4) -> dict:
     ops = {"anyOf": [op_schema(name, spec, max_iterations) for name in OPS]}
@@ -75,9 +78,13 @@ def proposal_schema(spec: ArchitectureSpec, parent_id: str, n: int, crossover_id
             "estimated_compute": {"type": "string"},
             "migration_strategy": {"type": "string"},
             "predicted_val_loss_delta": {"type": "number"},
+            "evidence": evidence_schema(),
+            "hypothesis": {"type": "string"},
+            "mechanism": {"type": "string"},
+            "prediction": prediction_schema(),
         },
-        "required": ["kind", "parent", "reasoning", "expected_benefit", "risks", "estimated_compute",
-                     "predicted_val_loss_delta"],
+        "required": ["kind", "parent", "evidence", "hypothesis", "mechanism", "prediction", "reasoning",
+                     "expected_benefit", "risks", "estimated_compute", "predicted_val_loss_delta"],
         "additionalProperties": False,
     }
     return {"type": "object",

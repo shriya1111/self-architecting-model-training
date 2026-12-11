@@ -396,7 +396,34 @@ Your objective changed the search as follows (code ready, 64 tests pass):
   - controls have no new parameters, so they are unaffected
   - this applies from cycle 3 on; earlier candidates trained without it
 
-## 23. Next
+## 24. Every candidate is a recorded, checked hypothesis
+
+From cycle 3 on, the architect must give four things with each proposal. The constrained output schema rejects any proposal without them.
+1. **Evidence:** what it observed, each as an exact number from the block telemetry or the archive. For example: block_12 util = 0.41, cand_018 gap_C = +0.0386.
+2. **Hypothesis:** why the change should help.
+3. **Mechanism:** how the operations implement that hypothesis.
+4. **Prediction:**
+   - a metric, a comparison and a threshold
+   - what would validate the hypothesis, and what would invalidate it
+   - available metrics: gap at B or C, compute-matched gap, inference FLOPs, retention, activity of the new mechanisms, adaptive passes per token
+
+After evaluation, each candidate records three checks:
+- **Every cited number** against the telemetry and archive the architect was shown: verified, misquoted (with the true value), or not found.
+- **The prediction** against the measured result: supported, refuted, or not tested (for example, when the candidate stopped before the predicted point).
+- **The predicted gap at B** against the measured one.
+
+From those, each candidate gets a verdict: do the results support the reasoning? The answer is yes, partly, no, or untested.
+
+The verdict appears in three places:
+- the candidate cards and architect-call sections of the reports
+- the lessons fed back to the architect, so it sees which of its hypotheses held
+- the archive summary it reads
+
+Candidates proposed before this change show "untested".
+
+**Also fixed:** when the MacBook slept, a lost connection while waiting on a Modal job was recorded as a job failure. It now pauses the stage, and the job is reattached. The one control job already marked failed this way gets a single retry. The loop now runs under `caffeinate -i`, so the Mac doesn't idle-sleep during exploration.
+
+## 25. Next
 
 Apply this round on the MacBook, then resume:
 1. reattach to cand_009

@@ -672,3 +672,36 @@ def test_deploy_mismatch_is_retryable():
     from experiments.progressive_evaluation import Search
     assert Search.timeout_retryable({"status": "failed", "error":
                                      "TypeError: TrainConfig.__init__() got an unexpected keyword argument 'x'"})
+
+
+def test_hypothesis_is_checked_against_telemetry_and_outcome():
+    from types import SimpleNamespace
+    from evolution.hypothesis import judge
+    pt = lambda g: SimpleNamespace(gap=g, candidate=None, control=None)  # noqa: E731
+    c = SimpleNamespace(
+        id="c1", parent_ids=["p"], status="rejected",
+        points={"A": pt(0.01), "B": pt(-0.004), "C": pt(None)},
+        evaluations={"activity": {"merge:block_3:br": 0.2}},
+        proposal={"ops": [{"op": "add_parallel_branch", "id": "br", "src": "block_2", "dst": "block_3"}],
+                  "evidence": [{"node": "block_2", "metric": "util", "value": 0.41},
+                               {"node": "block_5", "metric": "grad", "value": 9.0}],
+                  "hypothesis": "h", "mechanism": "m", "predicted_val_loss_delta": -0.002,
+                  "prediction": {"metric": "gap_B", "comparison": "<", "threshold": -0.0038,
+                                 "validates_if": "v", "invalidates_if": "i"}})
+    tel = {"blocks": {"block_2": {"neuron_utilisation": 0.412}, "block_5": {"grad_norm": 2.0}}}
+    h = judge(c, None, tel)
+    assert [e["check"] for e in h["observed"]] == ["verified", "mismatch"]
+    assert h["supported"] is True and h["reasoning_supported"].startswith("partly")
+    assert abs(h["gap_B_error"] - (-0.002)) < 1e-9
+    c.proposal["prediction"] = {"metric": "new_mechanism_activity", "comparison": ">", "threshold": 0.05}
+    assert judge(c, None, tel)["supported"] is True
+
+
+def test_schema_requires_hypothesis_fields():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_spec
+    from architect.schema import proposal_schema
+    s = proposal_schema(tiny_spec(), "root", 2, [])
+    req = s["properties"]["proposals"]["items"]["required"]
+    assert {"evidence", "hypothesis", "mechanism", "prediction"} <= set(req)

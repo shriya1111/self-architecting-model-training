@@ -573,6 +573,7 @@ class Search:
         self.archive.put(c, "t0")
         if not r.ok:
             c.evaluations["diagnosis"] = diagnose(c, self.state.get("threshold") or 0.0)
+            self.record_hypothesis(c)
             self.archive.put(c, "t0_diagnosis")
             self.log(f"{cid} rejected at T0: {r.reason}")
             return None
@@ -595,6 +596,7 @@ class Search:
             raise
         except Exception as e:
             c.status, c.status_reason = "failed", f"T1 job failed: {e}"
+            self.record_hypothesis(c)
             self.archive.put(c, "t1_failed")
             return c
         ctl = self.control(parent.id, self.cfg.t1_tokens)
@@ -613,6 +615,7 @@ class Search:
             c.status, c.status_reason = "failed", "training diverged (non-finite loss)"
             c.points["B"] = PointPair(status="not_reached", reason="diverged in T1")
             c.points["C"] = PointPair(status="not_reached", reason="diverged in T1")
+            self.record_hypothesis(c)
             self.archive.put(c, "t1_failed")
             self.keep_weights_only(c)
             return c
@@ -659,6 +662,7 @@ class Search:
             raise
         except Exception as e:
             c.status, c.status_reason = "failed", f"T2 job failed: {e}"
+            self.record_hypothesis(c)
             self.archive.put(c, "t2_failed")
             return c
         t1_ckpt, c.checkpoint = c.checkpoint, job["out_ckpt"]
@@ -754,6 +758,7 @@ class Search:
             self.keep_weights_only(c)   # kept for analysis (weights only)
         c.evaluations["diagnosis"] = diagnose(c, thr)
         c.evaluations["role"] = self.role_of(c)
+        self.record_hypothesis(c)
         self.archive.put(c, "decision")
         self.log(f"{c.id}: {c.status} - {c.evaluations['diagnosis']['category']}: "
                  f"{c.evaluations['diagnosis']['explanation']}")
@@ -774,6 +779,20 @@ class Search:
         c.evaluations["depth"] = {"generations": len(chain),
                                   "accumulated_changes": len(c.modifications) +
                                   sum(len(a.modifications) for a in chain)}
+
+    def record_hypothesis(self, c: Candidate) -> None:
+        """Check the architect's cited numbers and prediction against what was measured."""
+        from evolution.hypothesis import judge
+        if not (c.proposal or {}).get("_key") and not c.proposal:
+            return
+        try:
+            parent = self.archive.get(c.parent_ids[0]) if c.parent_ids else None
+            tel = (parent.evaluations.get("telemetry") if parent else None) or {}
+            c.evaluations["hypothesis"] = judge(c, self.archive, tel)
+            self.log(f"{c.id} hypothesis: {c.evaluations['hypothesis']['reasoning_supported']} — "
+                     f"{c.evaluations['hypothesis']['summary']}")
+        except Exception as e:   # a malformed hypothesis never stops the search
+            c.evaluations["hypothesis"] = {"summary": f"could not be checked: {e}", "reasoning_supported": "untested"}
 
     def refresh_roles(self) -> None:
         """Re-score novelty (from each candidate's measured activity) and roles under the current rules."""
