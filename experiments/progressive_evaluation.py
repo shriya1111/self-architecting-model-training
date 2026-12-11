@@ -842,7 +842,10 @@ class Search:
                 pts[int(k.split("_")[1])] = v
         xs = sorted(pts)
         lo = max(x for x in xs if x <= tokens)
-        hi = min(x for x in xs if x >= tokens)
+        above = [x for x in xs if x >= tokens]
+        # past the last evaluation point but within what the control trained (batch rounding):
+        # the last point stands in, the difference being a fraction of a batch
+        hi = min(above) if above else lo
         w = 0.0 if hi == lo else (tokens - lo) / (hi - lo)
         mix = {m: (1 - w) * pts[lo][m] + w * pts[hi][m] for m in ("val_loss", "retention_loss")
                if m in pts[lo] and m in pts[hi]}
