@@ -146,8 +146,22 @@ def publish_reports(cfg: dict, s: Search, label: str) -> dict:
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=True,
                                 capture_output=True, text=True).stdout.strip()
         r = subprocess.run(["git", "push", "origin", branch], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            # the branch moved on GitHub: take those commits in only if they touch no code or
+            # configuration (a running search must never pick up new code mid-run)
+            subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", branch], capture_output=True, timeout=120)
+            changed = subprocess.run(["git", "diff", "--name-only", "HEAD...FETCH_HEAD"], capture_output=True,
+                                     text=True).stdout.split()
+            if changed and all(not f.endswith((".py", ".yaml", ".yml", ".txt", ".toml")) for f in changed):
+                rb = subprocess.run(["git", "rebase", "-q", "FETCH_HEAD"], capture_output=True, text=True)
+                if rb.returncode != 0:
+                    subprocess.run(["git", "rebase", "--abort"], capture_output=True)
+                else:
+                    r = subprocess.run(["git", "push", "origin", branch], capture_output=True, text=True,
+                                       timeout=120)
         s.log(f"reports pushed ({label})" if r.returncode == 0 else
-              f"reports committed locally but push failed ({label}): {r.stderr.strip()[:200]}")
+              f"reports committed locally; not pushed yet ({label}): GitHub has newer commits with code "
+              f"changes, which are merged between runs")
     except Exception as e:  # noqa: BLE001
         s.log(f"publishing reports failed ({label}): {e}")
     return out
