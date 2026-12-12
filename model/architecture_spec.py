@@ -83,6 +83,20 @@ class RecurrenceSpec(BaseModel):
     ponder_cost: float = Field(default=0.001, ge=0.0)   # loss weight on expected passes per token
 
 
+class FeedbackSpec(BaseModel):
+    """Self-feedback around one block: y = f(x + g(y)), unrolled for a fixed number of passes.
+
+    y_0 = f(x);  y_k = f(x + (g(y_{k-1}) - y_{k-1}))  for k = 1 .. iterations-1
+    `via` is the residual block g (a node with no graph connections of its own); its output
+    change g(y) - y is fed back into f's input. g starts with zero output, so the first
+    insertion is exact. `node` may itself sit inside a loop (the feedback runs on every pass).
+    """
+    model_config = ConfigDict(extra="forbid")
+    node: str
+    via: str
+    iterations: int = Field(default=2, ge=2, le=MAX_ITERATIONS_HARD_CAP)
+
+
 class OutputSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source: str
@@ -97,6 +111,7 @@ class ArchitectureSpec(BaseModel):
     nodes: list[NodeSpec]
     connections: list[ConnectionSpec]
     recurrence: list[RecurrenceSpec] = Field(default_factory=list)
+    feedback: list[FeedbackSpec] = Field(default_factory=list)
     output: OutputSpec
 
     # ---- convenience -------------------------------------------------------
@@ -115,7 +130,17 @@ class ArchitectureSpec(BaseModel):
                 return c
         return None
 
+    def feedback_of(self, node_id: str) -> Optional[FeedbackSpec]:
+        for f in self.feedback:
+            if f.node == node_id:
+                return f
+        return None
+
+    def feedback_vias(self) -> set:
+        return {f.via for f in self.feedback}
+
     def consumers_of(self, node_id: str) -> list[ConnectionSpec]:
+
         return [c for c in self.connections if node_id in c.from_]
 
     def stream_dim(self, node_id: str) -> int:
@@ -137,6 +162,8 @@ class ArchitectureSpec(BaseModel):
                 c.pop("projection", None)
             if c.get("merge") == "add":
                 c.pop("merge", None)
+        if not d.get("feedback"):   # keeps specs (and fingerprints) of feedback-free graphs unchanged
+            d.pop("feedback", None)
         return d
 
     def to_yaml(self) -> str:

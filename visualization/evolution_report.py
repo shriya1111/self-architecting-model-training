@@ -89,6 +89,16 @@ def spec_diff(parent: ArchitectureSpec, child: ArchitectureSpec) -> list[str]:
             out.append(f"loop over {' -> '.join(blocks)} removed")
     if parent.output.tie_embeddings != child.output.tie_embeddings:
         out.append("input/output embeddings untied")
+    pf = {f.node: f for f in parent.feedback}
+    for f in child.feedback:
+        o = pf.get(f.node)
+        if o is None:
+            out.append(f"self-feedback on {f.node} via {f.via}, {f.iterations} passes")
+        elif o.iterations != f.iterations:
+            out.append(f"self-feedback on {f.node}: {o.iterations} -> {f.iterations} passes")
+    for nid in pf:
+        if child.feedback_of(nid) is None:
+            out.append(f"self-feedback on {nid} removed")
     return out or ["no structural change"]
 
 
@@ -367,6 +377,13 @@ def arch_diagram(spec: ArchitectureSpec, parent: Optional[ArchitectureSpec], tit
         s.append(f"<path class='s3' style='fill:none' stroke-width='2' d='M{x0:.1f},{T - 6} Q{(x0 + x1) / 2:.1f},{T - 34} {x1:.1f},{T - 6}'/>")
         s.append(f"<text class='t2' x='{(x0 + x1) / 2:.1f}' y='{T - 24}' text-anchor='middle'>loop x{r.iterations}"
                  f"{'' if r.share_weights else ' (separate weights)'}</text>")
+    for f in spec.feedback:   # self-feedback: a small arc from g back into its block
+        if f.node in pos and f.via in pos:
+            x0, x1 = pos[f.via], pos[f.node]
+            s.append(f"<path class='s1' style='fill:none' stroke-width='2' "
+                     f"d='M{x0:.1f},{T - 6} Q{(x0 + x1) / 2:.1f},{T - 26} {x1:.1f},{T - 6}'>"
+                     f"<title>self-feedback: {esc(f.via)} feeds {esc(f.node)}'s input, {f.iterations} passes</title></path>")
+            s.append(f"<text class='t2' x='{(x0 + x1) / 2:.1f}' y='{T - 28}' text-anchor='middle'>feedback x{f.iterations}</text>")
     for c in spec.connections:
         for src in c.from_[1:]:
             if src == "embedding" or src not in pos:
@@ -622,10 +639,39 @@ def outcome_text(c: Optional[Candidate]) -> str:
         tail = f"; latest gap {g:+.4f} at {p}" if g is not None else ""
         return f"{c.id}: {c.status}{tail} — {d['category']} ({d.get('stage')}): {d['explanation']}"
     if c.status == "rejected_t0":
-        return f"{c.id}: rejected by the free pre-check — {c.status_reason}"
+        cls = (c.evaluations.get("t0_analysis") or {}).get("class")
+        return f"{c.id}: rejected by the free pre-check{f' ({cls})' if cls else ''} — {c.status_reason}"
     g, p = latest_gap(c)
     tail = f"; latest gap {g:+.4f} at {p}" if g is not None else ""
     return f"{c.id}: {c.status}{tail} — {c.status_reason or ''}"
+
+
+def t0_rows(archive: Archive) -> list[dict]:
+    """Every proposal rejected before training, or repaired to pass: what kind of failure it was."""
+    from evolution.t0_analysis import classify
+    rows = []
+    for c in archive.all():
+        a = c.evaluations.get("t0_analysis")
+        if c.status != "rejected_t0" and not (a and a.get("repaired")):
+            continue
+        a = a or {**classify(c.status_reason or ""), "engine_version": 1, "legacy": True}
+        rep = a.get("repairs") or []
+        rv = c.evaluations.get("revisit") or {}
+        retest = [o.id for o in archive.all() if (o.proposal or {}).get("revisit_of") == c.id]
+        rows.append({
+            "id": c.id, "parent": c.parent_ids[0] if c.parent_ids else "",
+            "changes": "; ".join(describe_op(o) for o in ((c.proposal or {}).get("original_ops")
+                                                          or (c.proposal or {}).get("ops") or [])),
+            "class": a.get("class"), "error": a.get("error") or c.status_reason or "",
+            "explanation": a.get("explanation", ""), "extension": a.get("required_extension") or "",
+            "repair": (" / ".join("; ".join(x["notes"]) + f" -> {x['result']}" for x in rep)) or "",
+            "repaired": bool(a.get("repaired")),
+            "formulation": (c.proposal or {}).get("formulation", ""),
+            "reasoning": (c.proposal or {}).get("hypothesis") or (c.proposal or {}).get("reasoning", ""),
+            "revisit": (f"re-tested as {', '.join(retest)}" if retest else
+                        (f"re-checked with engine v{rv['engine_version']}: {rv['result']}" if rv else "")),
+        })
+    return rows
 
 
 def render_report(workdir: str | Path, archive: Archive, state: dict, budget: dict) -> dict:
@@ -706,6 +752,28 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
                 md.append(f"- *Predicted gap at B:* {p['predicted_val_loss_delta']:+.4f}")
             md += [f"- *{lab}:* {txt}" for lab, txt in hypothesis_lines(p, pr["candidate"])]
             md += [f"- **Outcome:** {outcome_text(pr['candidate'])}", ""]
+    t0r = t0_rows(archive)
+    md += ["## Rejected or repaired before training", "",
+           "Only *mathematically invalid* counts against the architecture. Duplicates, formatting errors, "
+           "misspecified operations, resource limits and engine limitations do not count toward a branch's "
+           "rejection limit; misspecified proposals are repaired without changing their mechanism, the error "
+           "goes back to the architect to reformulate, and they are re-tested when the engine gains the "
+           "capability they need.", ""]
+    if t0r:
+        md += ["| Candidate | Parent | Proposed | Class | Error | Repair | Engine extension needed | Revisit |",
+               "|---|---|---|---|---|---|---|---|"]
+        md += [f"| {r['id']} | {r['parent']} | {mdc(r['changes'])} | {r['class']}{' (repaired)' if r['repaired'] else ''} "
+               f"| {mdc(r['error'])} | {mdc(r['repair'])} | {mdc(r['extension'])} | {mdc(r['revisit'])} |" for r in t0r]
+    else:
+        md.append("None yet.")
+    unsup = state.get("unsupported_proposals") or []
+    if unsup:
+        md += ["", "### Valid but not yet supported (kept for future engine work)", ""]
+        for u in unsup:
+            md += [f"- **from {u['parent']} (cycle {u['cycle']})** — needs: {mdc(u.get('required_extension') or '?')}",
+                   f"  - formulation: {mdc(u.get('formulation') or '—')}",
+                   f"  - reasoning: {mdc(u.get('hypothesis') or u.get('reasoning') or '—')}"]
+    md += [""]
     md += ["## Candidate details", ""] + [candidate_card(archive, c, md=True) for c in trained]
     (out / "architect_actions.md").write_text("\n".join(md))
 
@@ -720,6 +788,19 @@ def render_report(workdir: str | Path, archive: Archive, state: dict, budget: di
             "arch_root": arch_diagram(ArchitectureSpec.from_dict(root.spec), None, "Original Qwen3-0.6B"),
             "budget": chart_budget(budget["pots"])}
     cards = "".join(candidate_card(archive, c) for c in trained)
+    _t0 = t0_rows(archive)
+    t0_html = ("<p class=muted>Only <i>mathematically invalid</i> counts against the architecture; the other classes "
+               "are repaired, sent back to the architect, or re-tested when the engine supports them.</p>"
+               "<table><tr><th>Candidate</th><th>Parent</th><th>Proposed</th><th>Class</th><th>Error</th>"
+               "<th>Repair</th><th>Engine extension needed</th><th>Revisit</th></tr>" +
+               "".join(f"<tr><td>{esc(r['id'])}</td><td>{esc(r['parent'])}</td><td>{esc(r['changes'])}</td>"
+                       f"<td>{esc(r['class'])}{' (repaired)' if r['repaired'] else ''}</td><td>{esc(r['error'])}</td>"
+                       f"<td>{esc(r['repair'])}</td><td>{esc(r['extension'])}</td><td>{esc(r['revisit'])}</td></tr>"
+                       for r in _t0) + "</table>") if _t0 else "<p class=muted>None yet.</p>"
+    for u in state.get("unsupported_proposals") or []:
+        t0_html += (f"<div class='card'><b>Valid but not yet supported</b> (from {esc(u['parent'])}): needs "
+                    f"{esc(u.get('required_extension') or '?')}<br><i>Formulation:</i> {esc(u.get('formulation') or '—')}"
+                    f"<br><i>Reasoning:</i> {esc(u.get('hypothesis') or u.get('reasoning') or '—')}</div>")
     act_html = []
     for a in acts:
         ps = []
@@ -780,6 +861,7 @@ its own diagram with changed blocks in blue and new blocks in orange.</p>{live['
 <h2>Candidates</h2><p class='muted'>Targets (research goals, not acceptance thresholds): ≥5% lower loss at matched compute, or ≥20% less inference compute at comparable quality, against the unchanged model trained on the lineage's whole compute.</p><table><tr><th>Candidate</th><th>Changes</th><th>Mechanisms (active)</th><th>Novelty</th><th>Depth</th><th>FLOPs vs parent</th><th>Gap B</th><th>Gap C</th><th>Cumulative vs original</th><th>vs baseline (compute)</th><th>Targets</th><th>Role</th></tr>{table}</table>
 <h2>Budget by pot</h2>{live['budget']}
 <h2>Architect calls</h2>{''.join(act_html) or '<p class=muted>No architect calls yet.</p>'}
+<h2>Rejected or repaired before training</h2>{t0_html}
 <h2>Candidate details</h2>{cards}
 </div><div id='tip'></div><script>
 const tip=document.getElementById('tip');

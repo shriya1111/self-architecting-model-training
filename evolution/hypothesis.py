@@ -76,7 +76,9 @@ def prompt_text() -> str:
   "prediction": {{"metric": ..., "comparison": "<" or ">", "threshold": <number>,
                  "validates_if": "...", "invalidates_if": "..."}} with metric one of
 {metrics}
-Every cited number is checked against the telemetry afterwards, and the prediction against the result."""
+  "formulation": the computation in equations (e.g. "h' = f(h + g(f(h)))", "y_l = W_15 x for l = 12..15")
+Every cited number is checked against the telemetry afterwards, and the prediction against the result.
+If our engine cannot express an idea, do not distort it: give its formulation and "required_extension"."""
 
 
 # --------------------------------------------------------------------------- judging

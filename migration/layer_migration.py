@@ -261,13 +261,64 @@ def remove_loop(spec, sd, first_block: str, seed: int = 0) -> MigrationResult:
 # ---------------------------------------------------------------------------
 
 def share_weights(spec, sd, node_id: str, target: str, seed: int = 0) -> MigrationResult:
-    for n in spec.nodes:
-        if n.share_with == node_id:
-            raise ValueError(f"{n.id} already shares {node_id}'s weights")
+    """`node_id` reuses `target`'s weights. Sharing chains are resolved: if `target` itself
+    shares X, node_id shares X; nodes that shared node_id follow it to the same owner. So
+    a chain 12->13, 13->14, 14->15 ends with 12, 13 and 14 all reusing block_15's weights."""
     new = spec.copy_spec()
-    new.node(node_id).share_with = target
+    owner = new.node(target).share_with or target
+    if owner == node_id:
+        raise ValueError(f"{target} already reuses {node_id}'s weights")
+    notes = [f"{node_id} now reuses {owner}'s weights"]
+    if owner != target:
+        notes.append(f"({target} already reuses {owner}'s weights, so the chain resolves to {owner})")
+    for n in new.nodes:
+        if n.share_with == node_id:
+            n.share_with = owner
+            notes.append(f"{n.id}, which reused {node_id}'s weights, now reuses {owner}'s")
+    new.node(node_id).share_with = owner
     out, _ = _assemble(new, sd, seed=seed)
-    return MigrationResult(new, out, "approximate", [f"{node_id} now reuses {target}'s weights"])
+    return MigrationResult(new, out, "approximate", notes)
+
+
+def add_feedback(spec, sd, node_id: str, new_id: str, type_: str = "mlp", iterations: int = 2,
+                 seed: int = 0, **dims) -> MigrationResult:
+    """Self-feedback around `node_id`: y = f(x + g(y)), unrolled `iterations` passes.
+    g (`new_id`) starts with zero output, so every pass reproduces the original block: exact."""
+    from model.architecture_spec import FeedbackSpec
+    if new_id in spec.node_ids():
+        raise ValueError(f"{new_id} already exists")
+    if spec.feedback_of(node_id):
+        raise ValueError(f"{node_id} already has a feedback")
+    new = spec.copy_spec()
+    node = _node_from_template(new, new_id, new.node(node_id).hidden_dim, type_, template=node_id, **dims)
+    loop = new.loop_of(node_id)   # keep a loop's blocks contiguous: g goes after the whole loop
+    _insert_node_after(new, node, loop.blocks[-1] if loop else node_id)
+    new.feedback.append(FeedbackSpec(node=node_id, via=new_id, iterations=iterations))
+    out, _ = _assemble(new, sd, zero_output_nodes=[new_id], seed=seed)
+    return MigrationResult(new, out, "exact",
+                           [f"self-feedback on {node_id} through {type_} block {new_id}, {iterations} passes "
+                            f"(g starts at zero: function unchanged)"])
+
+
+def set_feedback_iterations(spec, sd, node_id: str, iterations: int, seed: int = 0) -> MigrationResult:
+    new = spec.copy_spec()
+    fb = new.feedback_of(node_id)
+    if fb is None:
+        raise ValueError(f"{node_id} has no feedback")
+    fb.iterations = iterations
+    out, _ = _assemble(new, sd, seed=seed)
+    return MigrationResult(new, out, "approximate", [f"feedback on {node_id}: {iterations} passes"])
+
+
+def remove_feedback(spec, sd, node_id: str, seed: int = 0) -> MigrationResult:
+    new = spec.copy_spec()
+    fb = new.feedback_of(node_id)
+    if fb is None:
+        raise ValueError(f"{node_id} has no feedback")
+    new.feedback = [f for f in new.feedback if f.node != node_id]
+    new.nodes = [n for n in new.nodes if n.id != fb.via]
+    out, _ = _assemble(new, sd, seed=seed)
+    return MigrationResult(new, out, "approximate", [f"feedback on {node_id} removed"])
 
 
 def unshare_weights(spec, sd, node_id: str, seed: int = 0) -> MigrationResult:

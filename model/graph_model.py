@@ -113,6 +113,7 @@ class GraphModel(nn.Module):
                 self.halting[loop_key(r)] = unit
         self.aux_loss = None          # ponder cost of adaptive loops (added to the training loss)
         self.last_ponder: dict = {}   # mean passes per token, per adaptive loop (telemetry)
+        self.last_feedback: dict = {}  # |g(y) - y| / |x| on the first feedback pass, per block (telemetry)
 
         src_dim = spec.stream_dim(spec.output.source)
         out_dim = src_dim
@@ -155,21 +156,37 @@ class GraphModel(nn.Module):
         positions = torch.arange(past, past + T, device=input_ids.device)
         vals = {"embedding": self.embed(input_ids)}
 
-        def run(nid, it, x):
+        def run_block(nid, it, x, tag, with_probe):
             p = None
-            if probe is not None:
+            if with_probe:
                 p = lambda kind, t, _n=nid, _i=it: probe(_n, _i, kind, t)  # noqa: E731
                 probe(nid, it, "block_in", x)
             blk = self.block_for(nid, it)
             if self.training and self.grad_checkpointing and cache is None and probe is None:
                 y = torch.utils.checkpoint.checkpoint(blk, x, positions, use_reentrant=False)
             else:
-                y = blk(x, positions, cache, (nid, it), p)
-            if probe is not None:
+                y = blk(x, positions, cache, tag, p)
+            if with_probe:
                 probe(nid, it, "block_out", y)
             return y
 
-        done = set()
+        def run(nid, it, x):
+            fb = self.spec.feedback_of(nid)
+            if fb is None:
+                return run_block(nid, it, x, (nid, it), probe is not None)
+            # self-feedback: y_k = f(x + (g(y_{k-1}) - y_{k-1})); each pass has its own KV-cache slot
+            y = run_block(nid, it, x, (nid, it), False)
+            for k in range(1, fb.iterations):
+                g = run_block(fb.via, it, y, (fb.via, f"{it}.fb{k}"), False)
+                d = g - y
+                if probe is not None and k == 1:
+                    self.last_feedback[nid] = float((d.float().norm(dim=-1) /
+                                                     x.float().norm(dim=-1).clamp_min(1e-6)).mean())
+                # the final pass carries the telemetry probes
+                y = run_block(nid, it, x + d, (nid, f"{it}.fb{k}"), probe is not None and k == fb.iterations - 1)
+            return y
+
+        done = set(self.spec.feedback_vias())   # feedback blocks run inside their target's step
         for nid in self.order:
             if nid in done:
                 continue

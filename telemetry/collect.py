@@ -133,6 +133,7 @@ def mechanism_activity(model: GraphModel, report: dict) -> dict:
     loop:<first>       relative change of the stream per extra pass (or extra passes used, if adaptive)
     block:<id>         residual contribution of the block (attention + MLP)
     reinject:<first>   magnitude of the loop-input re-injection
+    feedback:<node>    size of the fed-back change relative to the block's input
     """
     from model.graph_model import loop_key
     act = {}
@@ -167,4 +168,8 @@ def mechanism_activity(model: GraphModel, report: dict) -> dict:
     for nid, b in (report.get("blocks") or {}).items():
         contrib = (b.get("attn_contribution") or 0.0) + (b.get("mlp_contribution") or 0.0)
         act[f"block:{nid}"] = round(float(contrib), 5)
+    for fb in spec.feedback:   # |g(y) - y| / |x|: how much the fed-back signal changes the block's input
+        v = float(model.last_feedback.get(fb.node, 0.0))
+        act[f"feedback:{fb.node}"] = round(v, 5)
+        act[f"block:{fb.via}"] = round(v, 5)
     return act

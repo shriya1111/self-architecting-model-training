@@ -62,7 +62,16 @@ def default_script() -> list[list[dict]]:
         [{"kind": "modify", "ops": [{"op": "add_parallel_branch", "src": "block_0", "dst": "block_2",
                                      "id": "branch_x", "type": "mlp"}],
           "expected_benefit": "parallel MLP branch", "predicted_val_loss_delta": -0.005},
-         {"kind": "no_change", "expected_benefit": "nothing to change"}],
+         {"kind": "modify", "ops": [{"op": "add_parallel_branch", "src": "block_1", "dst": "block_1",
+                                     "id": "self_fb", "type": "mlp"}],
+          "evidence": [{"node": "block_1", "metric": "grad", "value": 0.5}],
+          "hypothesis": "let block_1 refine its own output", "mechanism": "feed block_1's output back",
+          "prediction": {"metric": "new_mechanism_activity", "comparison": ">", "threshold": 0.01,
+                         "validates_if": "the feedback is used", "invalidates_if": "it stays at zero"},
+          "expected_benefit": "self-feedback (written as a cycle: repaired at T0)", "predicted_val_loss_delta": -0.001},
+         {"kind": "modify", "ops": [{"op": "share_weights", "node": "block_0", "target": "block_1"},
+                                    {"op": "share_weights", "node": "block_1", "target": "block_2"}],
+          "expected_benefit": "chained sharing", "predicted_val_loss_delta": 0.0}],
     ]
 
 

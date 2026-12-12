@@ -423,7 +423,43 @@ Candidates proposed before this change show "untested".
 
 **Also fixed:** when the MacBook slept, a lost connection while waiting on a Modal job was recorded as a job failure. It now pauses the stage, and the job is reattached. The one control job already marked failed this way gets a single retry. The loop now runs under `caffeinate -i`, so the Mac doesn't idle-sleep during exploration.
 
-## 25. Next
+## 25. Separating architectural failures from limits of our implementation
+
+**What I found in the cases you named:**
+- **cand_020** (chained weight sharing: block 12 shares 13, 13 shares 14, 14 shares 15) is mathematically valid: one block's weights are used four times on every loop pass. It failed only because the engine refused sharing chains. Chains now resolve to one owner, so 12, 13 and 14 all reuse block_15.
+- **cand_023** (a branch from block_15 into block_15) is self-feedback, y = f(x + g(y)). It is valid as a recurrence, but the engine treated it as a forbidden cycle. The engine now has native self-feedback (`add_feedback`):
+  - g starts at zero, so insertion is exact
+  - it runs for a fixed number of passes
+  - each pass has its own KV-cache slot
+  - it works on a block inside an existing loop, as in cand_023
+  - its activity is measured and counted for novelty
+- **cand_030** asked for a loop over blocks 13–14 of cand_001, where an inserted block 13b sits between them. The repair loops over the whole region 13 → 13b → 14.
+- **cand_011-type proposals** (a branch into a looped block): looped blocks may now take side inputs computed before the loop.
+
+**Every rejection before training is now classified:**
+- mathematically invalid
+- duplicate
+- incorrectly specified
+- unsupported by the engine
+- resource limit
+- formatting error
+
+**Repairs** keep the intended mechanism, and each one is recorded:
+- self-branch → self-feedback
+- a removed block's successor or predecessor takes its role
+- a width change over mixed widths is split per run of equal widths
+- a loop's missing intermediate blocks are filled in
+- passes over the configured limit are clipped
+
+**Feedback to the architect:** the exact error and its class go back once per branch and cycle so the architect can reformulate. If an idea really can't be expressed, the architect returns its equations ("formulation") and the extension it needs; these are kept in the report under "Valid but not yet supported". Every proposal now also carries a formulation.
+
+**Branch limits:** a generation in which nothing reached training only because of duplicates, formatting, misspecification, resource limits or engine limits doesn't count toward the 2-generation (performance) or 4-generation (exploratory) limit.
+
+**Revisits:** every earlier rejection is re-checked for free on CPU whenever the engine version increases (now version 3). Up to 2 per cycle that now pass are trained as new candidates linked to the original; cand_020 and cand_023 should be among the first. This spending comes from the exploration pot, under the same limits.
+
+**Reports:** a new section, "Rejected or repaired before training", lists class, exact error, repair, required extension and revisit status. Self-feedback appears in the diagrams and structural differences.
+
+## 26. Next
 
 Apply this round on the MacBook, then resume:
 1. reattach to cand_009

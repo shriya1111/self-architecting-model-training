@@ -62,6 +62,8 @@ class SearchConfig:
     exploratory_tolerance: float = 0.05    # ...as long as they stay within this gap of their control
     min_exploratory_novelty: float = 0.10  # an exploratory parent must differ from the original this much
     min_exploratory_gain: float = 0.02     # ...and add this much active novelty over its own parent
+    reformulate: bool = True               # T0 errors go back to the architect once per branch and cycle
+    revisit_per_cycle: int = 2             # earlier T0 rejections re-tested per cycle once the engine supports them
     stall_cycles: int = 4                  # stop after this many cycles with no new winner or exploratory parent
     capability_limits: dict = field(default_factory=lambda: {"arc_easy": 200, "hellaswag": 200})
     target_loss_reduction: float = 0.05    # research target: >= 5% lower loss at matched compute
@@ -528,6 +530,42 @@ class Search:
         d = proposal.model_dump()
         return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
+    def analyse_and_repair(self, proposal: Proposal, r):
+        """Classify a T0 failure; repair misspecified or unsupported-but-expressible proposals
+        without changing their mechanism (up to 3 rounds). Returns (proposal, result, analysis, original_ops)."""
+        from evolution.t0_analysis import classify, repair
+        analysis = classify(r.reason)
+        analysis["repairs"] = []
+        original_ops = None
+        cur = proposal
+        for _ in range(3):
+            if (not r.ok and analysis["class"] in ("incorrectly_specified", "unsupported", "resource_limit")
+                    and cur.kind == "modify" and cur.parent in self.archive):
+                parent_spec = ArchitectureSpec.from_dict(self.archive.get(cur.parent).spec)
+                fixed = repair(cur.ops, parent_spec, r.reason)
+                if not fixed:
+                    break
+                trial = cur.model_copy(deep=True)
+                trial.ops = fixed[0]
+                r2 = validate_proposal(trial, self.archive, self.limits(), self.cfg.min_novelty)
+                analysis["repairs"].append({"notes": fixed[1], "ops": fixed[0],
+                                            "result": "valid" if r2.ok else r2.reason})
+                if fixed[0] == cur.ops:
+                    break
+                if original_ops is None:
+                    original_ops = proposal.ops
+                cur, r = trial, r2
+                if r.ok:
+                    break
+                analysis["after_repair"] = classify(r.reason)
+            else:
+                break
+        analysis["repaired"] = bool(r.ok and analysis["repairs"])
+        if r.ok:
+            self.log(f"T0 repair ({analysis['class']}): {'; '.join(analysis['repairs'][-1]['notes'])}")
+            return cur, r, analysis, original_ops
+        return proposal if original_ops is None else cur, r, analysis, original_ops
+
     @staticmethod
     def proposal_core(d: dict) -> str:
         """What a proposal does (parent, kind, normalized operations, graph), ignoring its prose
@@ -541,7 +579,7 @@ class Search:
                 ops.append(o)
         core = {"kind": d.get("kind", "modify"), "parent": d.get("parent"), "ops": ops,
                 "new_spec": d.get("new_spec"), "crossover_with": d.get("crossover_with"),
-                "take_from_b": d.get("take_from_b") or []}
+                "take_from_b": d.get("take_from_b") or [], "revisit_of": d.get("revisit_of")}
         return json.dumps(core, sort_keys=True, default=str)
 
     def t0(self, proposal: Proposal, branch: Optional[str], generation: int) -> Optional[Candidate]:
@@ -555,6 +593,9 @@ class Search:
             if ep.get("_key") == key or (ep and self.proposal_core(ep) == core):
                 return None if existing.status == "rejected_t0" else existing
         r = validate_proposal(proposal, self.archive, self.limits(), self.cfg.min_novelty)
+        analysis, original_ops = None, None
+        if not r.ok:
+            proposal, r, analysis, original_ops = self.analyse_and_repair(proposal, r)
         cid = self.archive.next_id("cand")
         parent = self.archive.get(proposal.parent)
         spec = r.spec or parent.spec
@@ -564,18 +605,23 @@ class Search:
                       modifications=proposal.ops or ([{"op": "new_graph"}] if proposal.kind == "new_graph" else
                                                      [{"op": "crossover", "with": proposal.crossover_with,
                                                        "take": proposal.take_from_b}] if proposal.kind == "crossover" else []),
-                      proposal={**proposal.model_dump(), "_key": key}, migration_label=r.migration_label,
+                      proposal={**proposal.model_dump(), "_key": key,
+                                **({"original_ops": original_ops} if original_ops is not None else {})},
+                      migration_label=r.migration_label,
                       migration_notes=r.migration_notes, params=r.params, inference_flops_per_token=r.flops_per_token,
                       status="proposed" if r.ok else "rejected_t0", status_reason=r.reason, tier="T0")
         for p in ("A", "B", "C"):
             c.points[p] = PointPair(status="not_reached", reason="rejected at T0" if not r.ok else None)
+        if analysis is not None:
+            c.evaluations["t0_analysis"] = analysis
         self.record_novelty(c)
         self.archive.put(c, "t0")
         if not r.ok:
             c.evaluations["diagnosis"] = diagnose(c, self.state.get("threshold") or 0.0)
             self.record_hypothesis(c)
             self.archive.put(c, "t0_diagnosis")
-            self.log(f"{cid} rejected at T0: {r.reason}")
+            cls = (c.evaluations.get("t0_analysis") or {}).get("class", "")
+            self.log(f"{cid} rejected at T0 ({cls}): {r.reason}")
             return None
         return c
 
@@ -1172,6 +1218,19 @@ class Search:
                 break
             cycle = self.state["cycle"] + 1
             self.refresh_roles()
+            rkey = f"revisits/{cycle}"
+            if self.cfg.revisit_per_cycle and not self.state.get(rkey):
+                for old, prop in self.revisit_rejected(self.cfg.revisit_per_cycle):
+                    if not self.can_afford_t1():
+                        break
+                    ob = old.branch if old.branch in br else None
+                    c = self.t0(prop, ob, self.archive.get(prop.parent).generation + 1)
+                    if c is not None:
+                        c = self.evaluate_candidate(c, promote_best=True)
+                        if ob:
+                            self.branch_improved(ob, c)
+                self.state[rkey] = True
+                self._save_state()
             plans = self.state.setdefault("cycle_plans", {})
             progress = False
             for b in active:
@@ -1227,19 +1286,36 @@ class Search:
                     proposals = self.ask_architect(plan, parent, context, f"architect/{plan_key}")
                     if proposals is None:   # architect budget exhausted
                         return
-                improved = False
-                for prop in proposals:
-                    if prop.parent != parent.id and prop.parent not in self.archive:
-                        prop.parent = parent.id
-                    c = self.t0(prop, b, parent.generation + 1)
-                    if c is None or not self.can_afford_t1():
-                        continue
-                    c = self.evaluate_candidate(c, promote_best=(kind == "exploratory"))
-                    improved = self.branch_improved(b, c) or improved
-                    if c.evaluations.get("role") in ("validated_winner", "winner_candidate", "exploratory_parent"):
-                        plan["progress"] = progress = True
+                improved, tested, invalid, failed_t0 = self.run_proposals(proposals, parent, b, kind, plan)
+                # validation errors go back to the architect once per branch and cycle, to reformulate
+                if (failed_t0 or "reformulation" in plan) and self.cfg.reformulate and self.can_afford_t1():
+                    rplan = plan.setdefault("reformulation", {})
+                    self._save_state()
+                    rctx = dict(context, task=(
+                        f"Some of your proposals for {parent.id} were rejected BEFORE training by our checks. "
+                        f"For each, keep the computational mechanism you intended and express it correctly with "
+                        f"the operations available (new: add_feedback for y = f(x + g(y)); chained share_weights). "
+                        f"If our engine truly cannot express it, return kind 'no_change' with 'formulation' "
+                        f"(the computation in equations) and 'required_extension' (what the engine would need)."),
+                                rejected_before_training=failed_t0)
+                    rprops = ([Proposal.model_validate(p) for p in rplan["proposals"]] if "proposals" in rplan
+                              else self.ask_architect(rplan, parent, rctx, f"architect/{plan_key}/reformulate"))
+                    if rprops:
+                        if not rplan.get("unsupported_recorded"):
+                            for rp in rprops:
+                                if rp.kind == "no_change" and (rp.formulation or rp.required_extension):
+                                    self.record_unsupported(rp, parent.id)
+                            rplan["unsupported_recorded"] = True
+                        i2, t2_, inv2, _ = self.run_proposals(rprops, parent, b, kind, plan)
+                        improved, tested, invalid = improved or i2, tested or t2_, invalid or inv2
                 st = br[b]
-                st["stale"] = 0 if improved else st["stale"] + 1
+                if improved:
+                    st["stale"] = 0
+                elif tested or invalid:
+                    st["stale"] += 1
+                else:   # only formatting errors, duplicates or engine limits: not a failed generation
+                    self.log(f"branch {b}: no proposal reached training for reasons outside the architecture; "
+                             f"this generation does not count toward the branch's rejection limit")
                 plan["done"] = True
                 if st["stale"] >= self.patience(kind):
                     st["active"] = False
@@ -1251,6 +1327,78 @@ class Search:
             self._save_state()
             if self.on_cycle_end:
                 self.on_cycle_end(cycle)
+
+    def run_proposals(self, proposals, parent: Candidate, b: str, kind: str, plan: dict):
+        """T0 -> T1/T2 for a batch. Returns (improved, any trained, any architecturally invalid,
+        T0 failures to feed back to the architect)."""
+        improved = tested = invalid = False
+        failed = []
+        for prop in proposals:
+            if prop.kind == "no_change":
+                continue
+            if prop.parent != parent.id and prop.parent not in self.archive:
+                prop.parent = parent.id
+            n_before = len(self.archive.all())
+            c = self.t0(prop, b, parent.generation + 1)
+            if c is None:
+                newest = self.archive.all()[-1] if len(self.archive.all()) > n_before else None
+                if newest is not None and newest.status == "rejected_t0":
+                    a = newest.evaluations.get("t0_analysis") or {}
+                    invalid = invalid or a.get("class") == "mathematically_invalid"
+                    failed.append({"candidate": newest.id, "ops": prop.ops, "kind": prop.kind,
+                                   "hypothesis": prop.hypothesis or prop.reasoning,
+                                   "class": a.get("class"), "error": a.get("error"),
+                                   "explanation": a.get("explanation"),
+                                   "repair_tried": [x["notes"] for x in a.get("repairs", [])]})
+                continue
+            if not self.can_afford_t1():
+                continue
+            c = self.evaluate_candidate(c, promote_best=(kind == "exploratory"))
+            tested = True
+            improved = self.branch_improved(b, c) or improved
+            if c.evaluations.get("role") in ("validated_winner", "winner_candidate", "exploratory_parent"):
+                plan["progress"] = True
+        return improved, tested, invalid, failed
+
+    def record_unsupported(self, prop: Proposal, parent_id: str) -> None:
+        """Keep a valid-but-unsupported architecture: its reasoning, equations and the extension it needs."""
+        reg = self.state.setdefault("unsupported_proposals", [])
+        reg.append({"parent": parent_id, "cycle": self.state.get("cycle", 0) + 1, "reasoning": prop.reasoning,
+                    "hypothesis": prop.hypothesis, "formulation": prop.formulation,
+                    "required_extension": prop.required_extension, "ops": prop.ops})
+        self.log(f"unsupported architecture kept for later (needs: {prop.required_extension or 'unspecified'})")
+        self._save_state()
+
+    def revisit_rejected(self, limit: int) -> list:
+        """Re-check proposals rejected before training for reasons outside the architecture, once per
+        engine version; those that now pass are queued as new candidates (linked by revisit_of)."""
+        from evolution.t0_analysis import ENGINE_VERSION, classify
+        queued = []
+        for c in self.archive.all():
+            if c.status != "rejected_t0" or not c.proposal or c.proposal.get("revisit_of"):
+                continue
+            a = c.evaluations.get("t0_analysis") or {**classify(c.status_reason or ""), "engine_version": 1}
+            if a.get("class") not in ("incorrectly_specified", "unsupported", "formatting_error"):
+                continue
+            checked = (c.evaluations.get("revisit") or {}).get("engine_version", a.get("engine_version", 1))
+            if checked >= ENGINE_VERSION and (c.evaluations.get("revisit") or a.get("engine_version") == ENGINE_VERSION):
+                continue   # already checked against this engine
+            if any((o.proposal or {}).get("revisit_of") == c.id for o in self.archive.all()):
+                continue
+            d = {k: v for k, v in c.proposal.items() if k in Proposal.model_fields}
+            d["ops"] = c.proposal.get("original_ops") or d.get("ops") or []
+            d["revisit_of"] = c.id
+            prop = Proposal.model_validate(d)
+            r = validate_proposal(prop, self.archive, self.limits(), self.cfg.min_novelty)
+            if not r.ok:
+                prop2, r, _, _ = self.analyse_and_repair(prop, r)
+            c.evaluations["revisit"] = {"engine_version": ENGINE_VERSION, "result": "valid" if r.ok else r.reason}
+            self.archive.put(c, "revisit_check")
+            if r.ok and len(queued) < limit:
+                queued.append((c, prop))
+                self.log(f"{c.id} (rejected before training: {a.get('class')}) now passes with engine "
+                         f"version {ENGINE_VERSION}: re-tested")
+        return queued
 
     def ask_architect(self, plan: dict, parent: Candidate, context: dict, job_id: str):
         """Journaled, detached architect call: survives pauses and never pays twice."""

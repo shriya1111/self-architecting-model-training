@@ -45,6 +45,7 @@ FEATURES = {
     "mlp_width_cv": (0.3, 1.0),
     "depth_change": (6, 0.5),
     "untied": (1, 0.5),
+    "feedback": (1, 3.0),
 }
 
 
@@ -73,6 +74,7 @@ def _active_view(spec: ArchitectureSpec, activity: Optional[dict]) -> tuple[set,
 
 def features(spec: ArchitectureSpec, root_blocks: int, activity: Optional[dict] = None) -> dict:
     dead_in, dead_loop, dead_blk = _active_view(spec, activity)
+    dead_fb = {k.split(":")[1] for k, v in (activity or {}).items() if k.startswith("feedback:") and v < ACTIVE / 5}
     loops = [r for r in spec.recurrence if r.blocks[0] not in dead_loop]
     mlps = [n.intermediate_dim for n in spec.nodes if n.intermediate_dim]
     live_nodes = [n for n in spec.nodes if n.id not in dead_blk]
@@ -94,6 +96,7 @@ def features(spec: ArchitectureSpec, root_blocks: int, activity: Optional[dict] 
         "mlp_width_cv": (pstdev(mlps) / mean(mlps)) if len(mlps) > 1 else 0.0,
         "depth_change": abs(len(live_nodes) - root_blocks),
         "untied": int(not spec.output.tie_embeddings),
+        "feedback": sum(1 for f in spec.feedback if f.node not in dead_fb),
     }
 
 
@@ -129,6 +132,10 @@ def wl_labels(spec: ArchitectureSpec, activity: Optional[dict] = None, rounds: i
     for r in spec.recurrence:   # loop back-edge
         if r.blocks[0] not in dead_loop and r.blocks[0] in ins and r.blocks[-1] in ins:
             ins[r.blocks[0]].append((r.blocks[-1], "back"))
+    for f in spec.feedback:     # self-feedback edge: g reads the node and feeds back into it
+        if f.node in ins and f.via in ins:
+            ins[f.node].append((f.via, "feedback"))
+            ins[f.via].append((f.node, "feedback_in"))
     for n in spec.nodes:        # sharing edge
         if n.share_with and n.id in ins and n.share_with in ins:
             ins[n.id].append((n.share_with, "share"))

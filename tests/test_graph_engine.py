@@ -201,3 +201,75 @@ def test_adaptive_loop_halting_cache_and_gradients(ids):
     loss = out.float().pow(2).mean() + ma.aux_loss
     loss.backward()
     assert ma.halting["loop_block_1"].weight.grad is not None and ma.aux_loss.item() > 0
+
+
+def test_self_feedback_exact_causal_cached_and_trainable(tiny):
+    import torch
+    from evolution.mutation import apply_ops
+    from model.graph_model import GraphModel
+    sd = tiny.state_dict()
+    ids = torch.randint(0, 256, (2, 12))
+    base = tiny(ids)
+    for ops in ([{"op": "add_feedback", "node": "block_1", "id": "fb1", "type": "mlp", "iterations": 3}],
+                [{"op": "add_loop", "blocks": ["block_1", "block_2"], "iterations": 2},
+                 {"op": "add_feedback", "node": "block_2", "id": "fb2", "type": "transformer"}]):
+        r = apply_ops(tiny.spec, sd, ops)
+        m = GraphModel(r.spec)
+        m.load_state_dict(r.state_dict)
+        m.eval()
+        if len(ops) == 1:   # exact at insertion (g starts at zero)
+            assert r.label == "exact"
+            assert torch.allclose(m(ids), base, atol=1e-5)
+        # make g non-trivial, then check causality and the KV cache
+        with torch.no_grad():
+            for n, p in m.named_parameters():
+                if n.startswith(f"blocks.{ops[-1]['id']}.") and p.dim() == 2:
+                    p.normal_(0, 0.05)
+        full = m(ids)
+        ids2 = ids.clone(); ids2[:, 8:] = (ids2[:, 8:] + 1) % 256
+        assert torch.allclose(m(ids2)[:, :8], full[:, :8], atol=1e-5)
+        from model.primitives.core import KVCache
+        cache = KVCache()
+        a = m(ids[:, :7], cache)
+        b = m(ids[:, 7:], cache)
+        assert torch.allclose(torch.cat([a, b], 1), full, atol=1e-4)
+        m.train()
+        m(ids).sum().backward()
+        g = [p.grad for n, p in m.named_parameters() if n.startswith(f"blocks.{ops[-1]['id']}.")]
+        assert any(x is not None and x.abs().sum() > 0 for x in g)
+        est = r.spec and __import__("model.graph_validator", fromlist=["estimate"]).estimate(r.spec)
+        assert est.flops_per_token_fwd > __import__("model.graph_validator", fromlist=["estimate"]).estimate(tiny.spec).flops_per_token_fwd
+
+
+def test_chained_weight_sharing_resolves_to_one_owner(tiny):
+    from evolution.mutation import apply_ops
+    r = apply_ops(tiny.spec, tiny.state_dict(),
+                  [{"op": "share_weights", "node": "block_0", "target": "block_1"},
+                   {"op": "share_weights", "node": "block_1", "target": "block_2"},
+                   {"op": "share_weights", "node": "block_2", "target": "block_3"}])
+    assert [r.spec.node(f"block_{i}").share_with for i in range(4)] == ["block_3"] * 3 + [None]
+
+
+def test_feedback_on_a_block_inside_an_existing_loop(tiny):
+    from evolution.mutation import apply_ops
+    r = apply_ops(tiny.spec, tiny.state_dict(), [{"op": "add_loop", "blocks": ["block_1", "block_2"], "iterations": 2}])
+    r2 = apply_ops(r.spec, r.state_dict, [{"op": "add_feedback", "node": "block_1", "id": "fb"}])
+    assert r2.spec.feedback_of("block_1").via == "fb"
+
+
+def test_branch_from_outside_into_a_looped_block(tiny):
+    import torch
+    from evolution.mutation import apply_ops
+    from model.graph_model import GraphModel
+    r = apply_ops(tiny.spec, tiny.state_dict(), [{"op": "add_loop", "blocks": ["block_1", "block_2"], "iterations": 2}])
+    r2 = apply_ops(r.spec, r.state_dict, [{"op": "add_parallel_branch", "src": "block_0", "dst": "block_2",
+                                           "id": "side", "type": "mlp"}])
+    m1, m2 = GraphModel(r.spec), GraphModel(r2.spec)
+    m1.load_state_dict(r.state_dict); m2.load_state_dict(r2.state_dict)
+    ids = torch.randint(0, 256, (2, 10))
+    assert torch.allclose(m1.eval()(ids), m2.eval()(ids), atol=1e-5)   # zero-weight branch: exact
+    import pytest
+    from model.graph_validator import SpecError
+    with pytest.raises(Exception):
+        apply_ops(r.spec, r.state_dict, [{"op": "add_parallel_branch", "src": "block_1", "dst": "block_2",
+                                          "id": "inside", "type": "mlp"}])

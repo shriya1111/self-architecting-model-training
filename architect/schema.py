@@ -82,8 +82,10 @@ def proposal_schema(spec: ArchitectureSpec, parent_id: str, n: int, crossover_id
             "hypothesis": {"type": "string"},
             "mechanism": {"type": "string"},
             "prediction": prediction_schema(),
+            "formulation": {"type": "string"},
+            "required_extension": {"type": "string"},
         },
-        "required": ["kind", "parent", "evidence", "hypothesis", "mechanism", "prediction", "reasoning",
+        "required": ["kind", "parent", "evidence", "hypothesis", "mechanism", "prediction", "formulation", "reasoning",
                      "expected_benefit", "risks", "estimated_compute", "predicted_val_loss_delta"],
         "additionalProperties": False,
     }

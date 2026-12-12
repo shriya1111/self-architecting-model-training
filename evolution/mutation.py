@@ -21,16 +21,22 @@ OPS: dict[str, tuple[tuple, tuple, str]] = {
     "duplicate_block": (("node", "id"), (), "insert a copy of a block right after it"),
     "swap_blocks": (("a", "b"), (), "reorder a sequential pair a->b into b->a"),
     "set_hidden_dim": (("nodes", "dim"), ("keep_idx",), "give a set of nodes (same current width) a new residual width; projections are added at the boundaries"),
-    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input", "adaptive"), "run a chain of blocks repeatedly (iterations = maximum; adaptive=true lets each token learn how many passes to use)"),
+    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input", "adaptive"), "run a contiguous chain of blocks repeatedly (iterations = maximum; adaptive=true lets each token learn how many passes to use); blocks inside may also take side inputs computed before the loop"),
     "make_loop_adaptive": (("first_block",), ("iterations", "halt_threshold", "ponder_cost"), "turn an existing loop into an adaptive one: per-token learned halting, input-dependent number of passes (iterations = maximum)"),
     "set_loop_iterations": (("first_block", "iterations"), (), "change a loop's iteration count"),
     "remove_loop": (("first_block",), (), "remove a loop"),
-    "share_weights": (("node", "target"), (), "make a node reuse another node's weights (same shape)"),
+    "share_weights": (("node", "target"), (), "make a node reuse another node's weights (same shape); chains resolve to one owner, so 12->13, 13->14, 14->15 makes 12, 13, 14 all reuse block_15"),
     "unshare_weights": (("node",), (), "give a sharing node its own copy of the weights"),
     "add_skip": (("src", "dst"), (), "add a skip connection (zero initial weight)"),
     "remove_input": (("dst", "src"), (), "remove one input of a multi-input node"),
     "add_parallel_branch": (("src", "dst", "id"), ("type", "hidden_dim", "intermediate_dim", "num_heads", "num_kv_heads"), "new block fed by src and merged into dst with zero initial weight"),
     "untie_embeddings": ((), (), "give the output layer its own copy of the embedding matrix"),
+    "add_feedback": (("node", "id"), ("type", "iterations", "intermediate_dim", "num_heads", "num_kv_heads"),
+                     "self-feedback y = f(x + g(y)): new block g (type mlp|attention|transformer) reads the "
+                     "node's output and feeds its change back into the node's input, unrolled for `iterations` "
+                     "passes (default 2; g starts at zero); works inside loops too"),
+    "set_feedback_iterations": (("node", "iterations"), (), "change the number of feedback passes"),
+    "remove_feedback": (("node",), (), "remove a node's self-feedback"),
 }
 
 
@@ -121,6 +127,14 @@ def describe_op(op: dict) -> str:
         mw = f", MLP {g('intermediate_dim')}" if g("intermediate_dim") else ""
         return (f"add a parallel {g('type', 'mlp')} branch {g('id')} from {g('src')} into {g('dst')}"
                 f"{w}{mw} (starts with zero weight)")
+    if n == "add_feedback":
+        mw = f", MLP {g('intermediate_dim')}" if g("intermediate_dim") else ""
+        return (f"self-feedback on {g('node')}: new {g('type', 'mlp')} block {g('id')}{mw} reads its output and feeds "
+                f"the change back into its input, {g('iterations', 2)} passes (starts at zero)")
+    if n == "set_feedback_iterations":
+        return f"run the self-feedback on {g('node')} for {g('iterations')} passes"
+    if n == "remove_feedback":
+        return f"remove the self-feedback on {g('node')}"
     if n == "untie_embeddings":
         return "give the output layer its own copy of the embedding matrix"
     if n == "new_graph":
@@ -193,6 +207,13 @@ def apply_op(spec: ArchitectureSpec, sd: dict, op: dict[str, Any], seed: int = 0
         return L.add_parallel_branch(spec, sd, op["src"], op["dst"], op["id"], op.get("type", "mlp"),
                                      hidden_dim=op.get("hidden_dim"), seed=seed,
                                      **_dims(op, "intermediate_dim", "num_heads", "num_kv_heads"))
+    if n == "add_feedback":
+        return L.add_feedback(spec, sd, op["node"], op["id"], op.get("type", "mlp"), int(op.get("iterations", 2)),
+                              seed=seed, **_dims(op, "intermediate_dim", "num_heads", "num_kv_heads"))
+    if n == "set_feedback_iterations":
+        return L.set_feedback_iterations(spec, sd, op["node"], int(op["iterations"]), seed=seed)
+    if n == "remove_feedback":
+        return L.remove_feedback(spec, sd, op["node"], seed=seed)
     if n == "untie_embeddings":
         return L.untie_embeddings(spec, sd, seed=seed)
     raise OpError(n)

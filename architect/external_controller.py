@@ -114,7 +114,13 @@ def block_table(spec: ArchitectureSpec) -> list[str]:
             bits.append(f"mlp={n.intermediate_dim}")
         if n.num_heads:
             bits.append(f"heads={n.num_heads}/{n.num_kv_heads}")
-        bits.append("inputs=" + "+".join(c.from_) + (f" ({c.merge})" if len(c.from_) > 1 else ""))
+        if c is not None:
+            bits.append("inputs=" + "+".join(c.from_) + (f" ({c.merge})" if len(c.from_) > 1 else ""))
+        fb = spec.feedback_of(n.id)
+        if fb:
+            bits.append(f"self-feedback via {fb.via} x{fb.iterations} passes")
+        if n.id in spec.feedback_vias():
+            bits.append("feedback block (reads its target's output, feeds its input)")
         if loop:
             bits.append(f"loop x{loop.iterations} over {'+'.join(loop.blocks)}")
         if n.share_with:
@@ -181,7 +187,8 @@ class ModalArchitect:
         sys_prompt = SYSTEM_PROMPT.format(hypothesis_rules=prompt_text(), max_iter=context.get("max_iterations", 4),
                                           max_growth=context.get("max_param_growth", 0.25))
         user = {
-            "task": f"Propose {n} candidate(s) for parent {parent.id} (branch {parent.branch}).",
+            "task": context.get("task") or f"Propose {n} candidate(s) for parent {parent.id} (branch {parent.branch}).",
+            "objective": context.get("objective"),
             "operations": ops_reference(),
             "blocks": block_table(ArchitectureSpec.from_dict(parent.spec)),
             "parent_spec_yaml": compact_spec(ArchitectureSpec.from_dict(parent.spec)),
@@ -195,6 +202,8 @@ class ModalArchitect:
             "other_active_branches": context.get("branches", []),
             "remaining_resources": context.get("remaining", {}),
         }
+        if context.get("rejected_before_training"):
+            user["rejected_before_training"] = context["rejected_before_training"]
         return [{"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(user, default=str, indent=1)}]
 

@@ -99,9 +99,17 @@ def estimate(spec: ArchitectureSpec, seq_len: int = 2048) -> Estimate:
 
     details = {}
     executions = 0
+    via_of = {f.via: f for f in spec.feedback}
     for n in spec.nodes:
         loop = spec.loop_of(n.id)
         reps = loop.iterations if loop else 1
+        fb = spec.feedback_of(n.id)
+        if fb:                       # the block runs once per feedback pass
+            reps *= fb.iterations
+        if n.id in via_of:           # g runs between passes, on every pass of its target's loop
+            f = via_of[n.id]
+            tl = spec.loop_of(f.node)
+            reps = (tl.iterations if tl else 1) * (f.iterations - 1)
         own = node_params(n) if n.share_with is None else 0
         if loop and not loop.share_weights:
             own *= loop.iterations
@@ -128,10 +136,16 @@ def _effective_depth(spec: ArchitectureSpec) -> int:
     """Longest path (in block executions) from the embedding to the output."""
     order = topo_order(spec)
     depth = {"embedding": 0}
+    vias = spec.feedback_vias()
     for nid in order:
+        if nid in vias:
+            continue
         c = spec.inputs_of(nid)
         loop = spec.loop_of(nid)
         reps = loop.iterations if loop else 1
+        fb = spec.feedback_of(nid)
+        if fb:   # each pass is block, then g: 2K-1 sequential executions per loop pass
+            reps *= 2 * fb.iterations - 1
         depth[nid] = max(depth[s] for s in c.from_) + reps
     return depth[spec.output.source]
 
@@ -225,9 +239,31 @@ def validate(spec: ArchitectureSpec, limits: Optional[ResourceLimits] = None) ->
             raise SpecError(f"init_weights length mismatch for {c.to}")
         if c.merge in ("gated",) and len(c.from_) < 2:
             raise SpecError(f"gated merge into {c.to} needs at least two inputs")
+    vias = spec.feedback_vias()
     for nid in ids:
-        if nid not in incoming:
+        if nid not in incoming and nid not in vias:
             raise SpecError(f"node {nid} has no input")
+    fb_nodes = set()
+    for f in spec.feedback:
+        if f.node not in ids or f.via not in ids:
+            raise SpecError(f"feedback references unknown node ({f.node} via {f.via})")
+        if f.node == f.via:
+            raise SpecError("feedback via must be a separate block")
+        if f.node in fb_nodes:
+            raise SpecError(f"{f.node} has more than one feedback")
+        if f.node in vias:
+            raise SpecError(f"{f.node} is itself a feedback block")
+        fb_nodes.add(f.node)
+        if spec.node(f.via).hidden_dim != spec.node(f.node).hidden_dim:
+            raise SpecError(f"feedback block {f.via} must have {f.node}'s width {spec.node(f.node).hidden_dim}")
+        if f.via in incoming or any(f.via in c.from_ for c in spec.connections) or f.via == spec.output.source:
+            raise SpecError(f"feedback block {f.via} must not have graph connections")
+        if any(f.via in r.blocks for r in spec.recurrence):
+            raise SpecError(f"feedback block {f.via} cannot be in a loop (its target {f.node} may be)")
+        if f.iterations > limits.max_iterations:
+            raise SpecError(f"feedback on {f.node} has {f.iterations} passes > limit {limits.max_iterations}")
+    if len(vias) != len(spec.feedback):
+        raise SpecError("each feedback needs its own block")
 
     order = topo_order(spec)  # raises on cycles
 
@@ -239,7 +275,7 @@ def validate(spec: ArchitectureSpec, limits: Optional[ResourceLimits] = None) ->
         if nid in live:
             for s in incoming[nid].from_:
                 live.add(s)
-    dead = [i for i in ids if i not in live]
+    dead = [i for i in ids if i not in live and i not in vias]
     if dead:
         raise SpecError(f"nodes do not contribute to the output: {dead}")
 
@@ -254,10 +290,17 @@ def validate(spec: ArchitectureSpec, limits: Optional[ResourceLimits] = None) ->
             if b in in_loop:
                 raise SpecError(f"node {b} is in more than one loop")
             in_loop[b] = li
+        start = order.index(r.blocks[0])
         for prev, cur in zip(r.blocks, r.blocks[1:]):
             c = incoming[cur]
-            if c.from_ != [prev]:
-                raise SpecError(f"loop chain broken: {cur} must take exactly [{prev}] as input")
+            if c.from_[0] != prev:
+                raise SpecError(f"loop chain broken: {cur} must take {prev} as its main input")
+            # side inputs into a looped block are allowed when they are computed before the loop
+            # starts (the same value is merged in on every pass)
+            for side in c.from_[1:]:
+                if side in r.blocks or (side != "embedding" and order.index(side) > start):
+                    raise SpecError(f"loop chain broken: side input {side} of {cur} must be computed before "
+                                    f"the loop starts (side inputs from inside the loop are not supported)")
         first, last = spec.node(r.blocks[0]), spec.node(r.blocks[-1])
         if first.hidden_dim != last.hidden_dim:
             raise SpecError("loop start and end must have the same hidden_dim")

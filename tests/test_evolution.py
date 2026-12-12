@@ -232,3 +232,58 @@ def test_modal_architect_bills_ledger_and_parses(tmp_path):
     assert "operations" in seen["messages"][1]["content"]
     rep = led.report()["pots"]["architect_api"]
     assert rep["reserved"] == 0 and 0 <= rep["spent"] < 0.3
+
+
+def test_t0_classification():
+    from evolution.t0_analysis import classify
+    assert classify("not novel: duplicates cand_014")["class"] == "duplicate"
+    assert classify("SpecError: connection graph contains a cycle (use `recurrence` for loops)")["class"] == "unsupported"
+    assert classify("SpecError: loop chain broken: block_14 must take exactly [block_13] as input")["class"] == "unsupported"
+    assert classify("SpecError: nodes do not contribute to the output: ['x']")["class"] == "mathematically_invalid"
+    assert classify("OpError: unknown operation 'grow'; allowed: []")["class"] == "formatting_error"
+    assert classify("SpecError: parameter count 9 exceeds limit 8")["class"] == "resource_limit"
+    assert classify("ValueError: 'block_99' is not a node with inputs")["class"] == "incorrectly_specified"
+    assert not classify("not novel")["architectural"] and classify("causality violated")["architectural"]
+
+
+def test_repairs_keep_the_mechanism():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_model
+    from evolution.mutation import apply_ops
+    from evolution.t0_analysis import repair
+    m = tiny_model(num_layers=6)
+    spec, sd = m.spec, m.state_dict()
+    # cand_023: a branch from a block back into itself -> self-feedback
+    ops = [{"op": "add_parallel_branch", "src": "block_3", "dst": "block_3", "id": "b3a", "type": "mlp",
+            "intermediate_dim": 64}]
+    fixed, notes = repair(ops, spec, "SpecError: connection graph contains a cycle")
+    assert fixed[0]["op"] == "add_feedback" and fixed[0]["node"] == "block_3" and notes
+    assert apply_ops(spec, sd, fixed).spec.feedback_of("block_3").via == "b3a"
+    # cand_008: branch into a block removed by the same proposal -> its successor
+    ops = [{"op": "remove_block", "node": "block_3"},
+           {"op": "add_parallel_branch", "src": "block_2", "dst": "block_3", "id": "x", "type": "mlp"}]
+    fixed, _ = repair(ops, spec, "ValueError: 'block_3' is not a node with inputs")
+    assert fixed[1]["dst"] == "block_4"
+    apply_ops(spec, sd, fixed)
+    # cand_007: one width change across blocks of different widths -> one change per uniform run
+    r = apply_ops(spec, sd, [{"op": "set_hidden_dim", "nodes": ["block_2", "block_3"], "dim": 96}])
+    ops = [{"op": "set_hidden_dim", "nodes": ["block_1", "block_2", "block_3", "block_4"], "dim": 128}]
+    fixed, _ = repair(ops, r.spec, "OpError: all nodes in a region must currently share one hidden_dim")
+    assert [o["nodes"] for o in fixed] == [["block_1"], ["block_2", "block_3"], ["block_4"]]
+    out = apply_ops(r.spec, r.state_dict, fixed).spec
+    assert all(out.node(f"block_{i}").hidden_dim == 128 for i in range(1, 5))
+
+
+def test_loop_repair_fills_the_region_between_named_blocks():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_model
+    from evolution.mutation import apply_ops
+    from evolution.t0_analysis import repair
+    m = tiny_model(num_layers=6)
+    r = apply_ops(m.spec, m.state_dict(), [{"op": "insert_block", "after": "block_2", "id": "block_2b"}])
+    ops = [{"op": "add_loop", "blocks": ["block_2", "block_3"], "iterations": 2}]
+    fixed, _ = repair(ops, r.spec, "SpecError: loop chain broken: block_3 must take exactly [block_2] as input")
+    assert fixed[0]["blocks"] == ["block_2", "block_2b", "block_3"]
+    apply_ops(r.spec, r.state_dict, fixed)

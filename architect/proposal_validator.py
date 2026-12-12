@@ -39,6 +39,9 @@ class Proposal(BaseModel):
     hypothesis: str = ""                               # why the change should help
     mechanism: str = ""                                # how the operations implement it
     prediction: Optional[dict] = None                  # metric, comparison, threshold, validates/invalidates_if
+    formulation: str = ""                              # the computation in equations
+    required_extension: str = ""                       # engine capability needed, if not expressible yet
+    revisit_of: Optional[str] = None                   # re-test of an earlier proposal rejected before training
     normalization_notes: list[str] = Field(default_factory=list)  # aliases mapped before validation
 
 
