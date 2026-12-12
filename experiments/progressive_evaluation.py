@@ -763,7 +763,10 @@ class Search:
         cheaper = eff["flops_vs_parent"] <= 1 - self.cfg.efficiency_margin
         clear_win = gb < -thr and self.retention_ok(c.points["B"])
         efficient = cheaper and gb <= thr and self.retention_ok(c.points["B"])
-        plausible = gb < thr and self.retention_ok(c.points["B"]) and promote_best
+        # level at A and at B (well inside the noise): extending such a candidate has never changed its
+        # outcome, so exploratory T2 is spent only on candidates that moved
+        no_effect = abs(ga) < thr / 4 and abs(gb) < thr / 4
+        plausible = gb < thr and self.retention_ok(c.points["B"]) and promote_best and not no_effect
         # a bad weight transplant that heals fast deserves more tokens before judging the architecture
         healing = (self.cfg.healing_check and ga > 5 * thr and gb > thr and gb <= 0.5 * ga
                    and self.ledger.available(self.pot()) > 3 * self.est_cost(self.cfg.t2_tokens, 2))
