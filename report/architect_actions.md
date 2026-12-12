@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-12 01:26 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-12 01:27 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $34.61 of $150.
+Spent $34.62 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
