@@ -78,7 +78,9 @@ def prompt_text() -> str:
 {metrics}
   "formulation": the computation in equations (e.g. "h' = f(h + g(f(h)))", "y_l = W_15 x for l = 12..15")
 Every cited number is checked against the telemetry afterwards, and the prediction against the result.
-If our engine cannot express an idea, do not distort it: give its formulation and "required_extension"."""
+If our engine cannot express an idea, do not distort it: give its formulation and "required_extension".
+A prediction must be falsifiable by THIS experiment: if you expect an improvement, the threshold must be
+an improvement (e.g. gap_B < -0.004), not merely "no worse than the screening threshold"."""
 
 
 # --------------------------------------------------------------------------- judging
@@ -205,7 +207,11 @@ def judge(c, archive, parent_telemetry: dict) -> dict:
         rec["predicted_gap_B"], rec["measured_gap_B"] = pb, gb
         rec["gap_B_error"] = gb - pb
         parts.append(f"predicted gap at B {pb:+.4f}, measured {gb:+.4f}")
-    if verdict is True and n_bad == 0:
+    weak = (verdict is True and pb is not None and gb is not None and pb < 0 and gb > pb / 2)
+    if weak:   # the stated threshold was met, but the improvement the architect expected did not appear
+        rec["reasoning_supported"] = (f"partly (threshold met, but the predicted improvement {pb:+.4f} at B "
+                                      f"did not appear: measured {gb:+.4f})")
+    elif verdict is True and n_bad == 0:
         rec["reasoning_supported"] = "yes"
     elif verdict is False:
         rec["reasoning_supported"] = "no"

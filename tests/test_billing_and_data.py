@@ -705,3 +705,14 @@ def test_schema_requires_hypothesis_fields():
     s = proposal_schema(tiny_spec(), "root", 2, [])
     req = s["properties"]["proposals"]["items"]["required"]
     assert {"evidence", "hypothesis", "mechanism", "prediction"} <= set(req)
+
+
+def test_weak_prediction_is_only_partly_supported():
+    from types import SimpleNamespace
+    from evolution.hypothesis import judge
+    pt = lambda g: SimpleNamespace(gap=g, candidate=None, control=None)  # noqa: E731
+    c = SimpleNamespace(id="c", parent_ids=["p"], status="rejected",
+                        points={"A": pt(0.0), "B": pt(-0.0001), "C": pt(0.0)}, evaluations={},
+                        proposal={"predicted_val_loss_delta": -0.005,
+                                  "prediction": {"metric": "gap_B", "comparison": "<", "threshold": 0.0038}})
+    assert judge(c, None, {})["reasoning_supported"].startswith("partly")
