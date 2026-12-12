@@ -1218,18 +1218,27 @@ class Search:
                 break
             cycle = self.state["cycle"] + 1
             self.refresh_roles()
+            self.finish_incomplete()
             rkey = f"revisits/{cycle}"
-            if self.cfg.revisit_per_cycle and not self.state.get(rkey):
-                for old, prop in self.revisit_rejected(self.cfg.revisit_per_cycle):
+            rv = self.state.get(rkey)
+            if self.cfg.revisit_per_cycle and not (rv is True or (isinstance(rv, dict) and rv.get("done"))):
+                if not isinstance(rv, dict):   # choose once per cycle; a resumed run re-uses the choice
+                    rv = self.state[rkey] = {"queued": [{"old": old.id, "proposal": prop.model_dump()} for old, prop
+                                                        in self.revisit_rejected(self.cfg.revisit_per_cycle)],
+                                             "done": False}
+                    self._save_state()
+                for q in rv["queued"]:
                     if not self.can_afford_t1():
                         break
+                    old = self.archive.get(q["old"])
+                    prop = Proposal.model_validate(q["proposal"])
                     ob = old.branch if old.branch in br else None
                     c = self.t0(prop, ob, self.archive.get(prop.parent).generation + 1)
                     if c is not None:
                         c = self.evaluate_candidate(c, promote_best=True)
                         if ob:
                             self.branch_improved(ob, c)
-                self.state[rkey] = True
+                rv["done"] = True
                 self._save_state()
             plans = self.state.setdefault("cycle_plans", {})
             progress = False
@@ -1359,6 +1368,16 @@ class Search:
             if c.evaluations.get("role") in ("validated_winner", "winner_candidate", "exploratory_parent"):
                 plan["progress"] = True
         return improved, tested, invalid, failed
+
+    def finish_incomplete(self) -> None:
+        """Candidates left mid-evaluation by an interrupted step (e.g. a revisit) are completed."""
+        for c in self.archive.all():
+            if (c.parent_ids and c.status in ("proposed", "training", "trained") and c.tier != "T0"
+                    and not c.id.startswith("ctl_") and self.can_afford_t1()):
+                self.log(f"{c.id}: finishing an evaluation that was interrupted")
+                c = self.evaluate_candidate(c, promote_best=True)
+                if c.branch in self.state["branches"]:
+                    self.branch_improved(c.branch, c)
 
     def record_unsupported(self, prop: Proposal, parent_id: str) -> None:
         """Keep a valid-but-unsupported architecture: its reasoning, equations and the extension it needs."""
