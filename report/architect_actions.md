@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-12 00:59 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-12 01:01 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $32.91 of $150.
+Spent $32.99 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -526,6 +526,10 @@ type
 ### Call 16 — parent root ($0.075, 95 s)
 
 ### Call 17 — parent root ($0.092, 120 s)
+
+### Call 18 — parent cand_055 ($0.036, 41 s)
+
+### Call 19 — parent root ($0.045, 53 s)
 
 ## Rejected or repaired before training
 
