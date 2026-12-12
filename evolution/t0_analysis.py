@@ -61,9 +61,10 @@ _RULES = [
 
 def classify(reason: str) -> dict:
     reason = reason or ""
+    err = reason if len(reason) <= 1500 else reason[:1500] + f"... [{len(reason) - 1500} more characters]"
     for cls, pat, expl, ext in _RULES:
         if re.search(pat, reason):
-            return {"class": cls, "error": reason, "explanation": expl, "required_extension": ext,
+            return {"class": cls, "error": err, "explanation": expl, "required_extension": ext,
                     "architectural": cls not in NOT_ARCHITECTURAL, "engine_version": ENGINE_VERSION}
     return {"class": "incorrectly_specified", "error": reason, "explanation": "", "required_extension": None,
             "architectural": False, "engine_version": ENGINE_VERSION}

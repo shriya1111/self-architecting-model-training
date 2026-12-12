@@ -141,6 +141,14 @@ def compact_spec(spec: ArchitectureSpec) -> str:
     return yaml.safe_dump(spec.to_dict(), sort_keys=False, width=120)
 
 
+def clip(text, n: int = 300):
+    """Keep prompt entries short: error messages can embed whole specs."""
+    if text is None:
+        return None
+    text = str(text)
+    return text if len(text) <= n else text[:n] + f"... [{len(text) - n} more characters]"
+
+
 def archive_summary(archive: Archive, limit: int = 30) -> list[dict]:
     """Read-only view: what was tried, what it cost, what happened (wins and failures)."""
     out = []
@@ -149,12 +157,13 @@ def archive_summary(archive: Archive, limit: int = 30) -> list[dict]:
             continue
         out.append({
             "id": c.id, "parents": c.parent_ids, "branch": c.branch, "status": c.status,
-            "reason": c.status_reason, "changes": c.modifications, "migration": c.migration_label,
+            "reason": clip(c.status_reason), "changes": clip(json.dumps(c.modifications, default=str), 600),
+            "migration": c.migration_label,
             "gap_A": c.points["A"].gap, "gap_B": c.points["B"].gap, "gap_C": c.points["C"].gap,
             "retention_B": c.points["B"].candidate.retention if c.points["B"].candidate else None,
             "params": c.params, "inference_flops_per_token": c.inference_flops_per_token,
             "predicted_gap_B": (c.proposal or {}).get("predicted_val_loss_delta"),
-            "hypothesis_verdict": (c.evaluations.get("hypothesis") or {}).get("summary"),
+            "hypothesis_verdict": clip((c.evaluations.get("hypothesis") or {}).get("summary")),
             "vs_original_model": c.evaluations.get("vs_root"),
             "compute_matched_gap": {p: v.get("gap_val_loss")
                                     for p, v in (c.evaluations.get("compute_matched") or {}).items()},
@@ -212,6 +221,13 @@ class ModalArchitect:
         }
         if context.get("rejected_before_training"):
             user["rejected_before_training"] = context["rejected_before_training"]
+        # keep the prompt well inside the context window (about 3.5 characters per token):
+        # drop the oldest archive rows and lessons first
+        while len(json.dumps(user, default=str)) > 70_000 and (user["experiment_archive"] or user["lessons_so_far"]):
+            if user["lessons_so_far"]:
+                user["lessons_so_far"] = user["lessons_so_far"][1:]
+            if user["experiment_archive"]:
+                user["experiment_archive"] = user["experiment_archive"][1:]
         return [{"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(user, default=str, indent=1)}]
 

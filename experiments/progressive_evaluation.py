@@ -609,7 +609,10 @@ class Search:
                                 **({"original_ops": original_ops} if original_ops is not None else {})},
                       migration_label=r.migration_label,
                       migration_notes=r.migration_notes, params=r.params, inference_flops_per_token=r.flops_per_token,
-                      status="proposed" if r.ok else "rejected_t0", status_reason=r.reason, tier="T0")
+                      status="proposed" if r.ok else "rejected_t0",
+                      status_reason=(r.reason if not r.reason or len(r.reason) <= 1500
+                                     else r.reason[:1500] + f"... [{len(r.reason) - 1500} more characters]"),
+                      tier="T0")
         for p in ("A", "B", "C"):
             c.points[p] = PointPair(status="not_reached", reason="rejected at T0" if not r.ok else None)
         if analysis is not None:
@@ -1217,6 +1220,10 @@ class Search:
                 self.log("exploration allocation exhausted (or candidate cap reached)")
                 break
             self.state["stalled_cycles"] = self.count_stalled_cycles()
+            if getattr(self, "arch_fail_streak", 0) >= 4:   # counted within this run
+                self.log("the architect failed 4 times in a row: exploration stopped for a human to look "
+                         "(these failures do not count as architectural results)")
+                break
             if self.state.get("stalled_cycles", 0) >= self.cfg.stall_cycles:
                 self.log(f"no new winner or exploratory parent in {self.cfg.stall_cycles} cycles: search stopped")
                 break
@@ -1501,14 +1508,16 @@ class Search:
                 try:
                     props = self.architect.finish(plan["architect_call"], wait)
                 except Exception as e:
-                    plan["architect_failed"] = str(e)
+                    plan["architect_failed"] = str(e)[:2000]
                     plan["proposals"] = []
+                    self.arch_fail_streak = getattr(self, "arch_fail_streak", 0) + 1
                     self.log(f"architect call {job_id} failed (charged): {e}")
                     self._save_state()
                     return []
                 if props is not None:
                     break
         plan["proposals"] = [p.model_dump() for p in props]
+        self.arch_fail_streak = 0
         self._save_state()
         return props
 

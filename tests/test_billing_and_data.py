@@ -725,3 +725,8 @@ def test_every_module_compiles():
     for f in root.rglob("*.py"):
         if ".venv" not in f.parts and "runs" not in f.parts:
             py_compile.compile(str(f), doraise=True)
+
+
+def test_long_error_texts_are_clipped_in_the_prompt():
+    from architect.external_controller import clip
+    assert len(clip("x" * 40000)) < 400

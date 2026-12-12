@@ -148,8 +148,9 @@ class ArchitectLLM:
         t0 = time.time()
         constrained = False
         # the reply must fit beside the prompt: cap it to the room left in the context window
-        n_prompt = len(self.llm.get_tokenizer().apply_chat_template(messages, tokenize=True,
-                                                                     add_generation_prompt=True))
+        tok = self.llm.get_tokenizer()
+        n_prompt = len(tok.encode(tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True),
+                                  add_special_tokens=False))
         room = ARCHITECT_CONTEXT - n_prompt - 32
         if room < 2048:
             raise ValueError(f"prompt of {n_prompt} tokens leaves only {room} for the reply")

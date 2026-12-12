@@ -116,4 +116,5 @@ def lesson_line(c: Candidate, thr: float) -> Optional[str]:
     ops = ", ".join(m.get("op", "?") for m in c.modifications)
     h = c.evaluations.get("hypothesis") or {}
     tail = f" | hypothesis {h['reasoning_supported']}: {h.get('summary', '')}" if h.get("reasoning_supported") else ""
-    return f"{c.id} [{ops}] -> {d['category']} ({d.get('stage')}): {d['explanation']}{tail}"
+    line = f"{c.id} [{ops}] -> {d['category']} ({d.get('stage')}): {d['explanation']}{tail}"
+    return line if len(line) <= 500 else line[:500] + "..."   # error texts can embed whole specs
