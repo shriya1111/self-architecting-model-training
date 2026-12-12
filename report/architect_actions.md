@@ -2,7 +2,7 @@
 
 Generated 2026-12-12 01:25 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $34.42 of $150.
+Spent $34.43 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
