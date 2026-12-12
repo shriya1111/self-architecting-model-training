@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-12 01:01 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-12 01:21 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $32.99 of $150.
+Spent $33.76 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -40,7 +40,7 @@ Spent $32.99 of $150.
 
 - **Validated winners:** none yet
 - **Winner candidates (not yet validated):** cand_037
-- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054, cand_056
+- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054, cand_056, cand_057
 - **Pareto frontier** (gap, FLOPs, novelty): cand_037, cand_040, cand_041, cand_043, cand_053
 
 ## Candidates
@@ -106,6 +106,10 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 | cand_054 | run block_13 -> block_14 up to 2 times (shared weights, re-injecting the loop input) | recurrence, attention-only blocks, MLP-only blocks | 0.58 | 4 | 107.0% | +0.0149 | +0.0041 | +0.4045 | +18.09% | — | exploratory_parent |
 | cand_055 | change the residual width of block_12, block_13, block_14 to 1280; set the MLP of block_12 to 1536 neurons; set the MLP of block_13 to 2048 neurons; set the MLP of block_14 to 1536 neurons; change the residual width of block_15, block_16, block_17 to 1280; set the MLP of block_15 to 1536 neurons; set the MLP of block_16 to 2048 neurons; set the MLP of block_17 to 1536 neurons | heterogeneous widths | 0.26 | 1 | 99.4% | +0.1089 | — | +0.0964 | +4.56% | — | rejected |
 | cand_056 | run block_12 up to 2 times (shared weights, adaptive halting) | recurrence, adaptive halting | 0.17 | 1 | 102.7% | +0.0239 | +0.0118 | -0.0119 | +0.50% | — | exploratory_parent |
+| cand_057 | self-feedback on block_15: new mlp block block_15_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | MLP-only blocks, heterogeneous widths | 0.34 | 2 | 103.3% | -0.0003 | — | +0.0853 | +4.20% | — | exploratory_parent |
+| cand_058 | add a skip connection block_10 -> block_12 (starts with zero weight) | heterogeneous widths | 0.26 | 2 | 100.2% | -0.0002 | — | +0.0853 | +4.20% | — | rejected |
+| cand_059 | make the loop starting at block_12 adaptive: each token learns how many passes to use (up to 2 passes) | heterogeneous widths | 0.26 | 2 | 100.0% | — | — | — | — | — | — |
+| cand_060 | replace the whole graph with a new architecture | heterogeneous widths | 0.26 | 2 | 100.0% | — | — | — | — | — | — |
 
 ## Architect calls
 
@@ -531,6 +535,545 @@ type
 
 ### Call 19 — parent root ($0.045, 53 s)
 
+### Call 20 — parent cand_055 ($0.187, 253 s)
+
+**Observations:** The parent candidate (cand_055) has a high validation loss gap at B (+0.1089) and failed to recover knowledge retention. The structural changes involved setting hidden dimensions and MLP widths for several blocks, but these changes did not lead to performance improvements. Most of the previous attempts to modify the architecture either failed to improve performance or had no significant effect. The only promising approach was the addition of skip connections (e.g., cand_043), which slightly reduced the validation loss gap at B. This suggests that introducing new connectivity patterns and using dynamic computation (e.g., adaptive loops or feedback) might be more effective than simple dimension changes.
+
+**Proposal 1** (modify)
+- self-feedback on block_15: new mlp block block_15_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+- *Reasoning:* The parent candidate (cand_055) has a high validation loss gap at B and failed to improve knowledge retention. Introducing a feedback mechanism in a critical block might help retain knowledge and improve the model's performance. The block_15 has a high gradient norm and is a good candidate for feedback.
+- *Expected benefit:* Adding a feedback mechanism to block_15 might improve knowledge retention and reduce the validation loss gap at B by allowing the model to refine its outputs iteratively.
+- *Risks:* The feedback mechanism might increase the computational cost and could potentially lead to overfitting if not properly regularized.
+- *Estimated compute:* +5% params, +10% inference FLOPs
+- *Predicted gap at B:* -0.0100
+- *Observed:* block_15 grad = 1.93 [verified]; block_15 util = 0.992 [verified]
+- *Why it should help:* Adding a feedback mechanism to block_15 will improve knowledge retention and reduce the validation loss gap at B by allowing the model to refine its outputs iteratively.
+- *How the operation implements it:* Adding a feedback mechanism to block_15 will allow the model to refine its outputs iteratively, which can improve knowledge retention and reduce the validation loss gap at B.
+- *Prediction:* gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005
+- *Do the results support the reasoning?:* no — evidence: 2 of 2 cited numbers verified; refuted: gap_B = -0.0003 (predicted < -0.0050); predicted gap at B -0.0100, measured -0.0003
+- **Outcome:** cand_057: rejected; latest gap -0.0003 at B — no_effect (architecture): started level (-0.0001) and stayed level (-0.0003): the new structure was not used enough to matter in this many tokens
+
+**Proposal 2** (modify)
+- add a skip connection block_10 -> block_12 (starts with zero weight)
+- *Reasoning:* The parent candidate (cand_055) has a high validation loss gap at B. Introducing a skip connection from block_10 to block_12 might help the model retain knowledge and improve performance by allowing gradients to flow more effectively.
+- *Expected benefit:* Adding a skip connection from block_10 to block_12 might improve knowledge retention and reduce the validation loss gap at B by allowing gradients to flow more effectively.
+- *Risks:* The skip connection might not have a significant impact on performance if the information from block_10 is not useful for block_12.
+- *Estimated compute:* +1% params, +2% inference FLOPs
+- *Predicted gap at B:* -0.0050
+- *Observed:* block_10 grad = 1.88 [verified]; block_12 grad = 1.49 [verified]
+- *Why it should help:* Adding a skip connection from block_10 to block_12 will improve knowledge retention and reduce the validation loss gap at B by allowing gradients to flow more effectively.
+- *How the operation implements it:* Adding a skip connection from block_10 to block_12 will allow gradients to flow more effectively, which can improve knowledge retention and reduce the validation loss gap at B.
+- *Prediction:* gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005
+- *Do the results support the reasoning?:* no — evidence: 2 of 2 cited numbers verified; refuted: gap_B = -0.0002 (predicted < -0.0050); predicted gap at B -0.0050, measured -0.0002
+- **Outcome:** cand_058: rejected; latest gap -0.0002 at B — no_effect (architecture): started level (-0.0001) and stayed level (-0.0002): the new structure was not used enough to matter in this many tokens
+
+**Proposal 3** (modify)
+- make the loop starting at block_12 adaptive: each token learns how many passes to use (up to 2 passes)
+- *Reasoning:* The parent candidate (cand_055) has a high validation loss gap at B. Introducing an adaptive loop around block_12 might help the model retain knowledge and improve performance by allowing it to dynamically adjust the number of passes based on the input.
+- *Expected benefit:* Introducing an adaptive loop around block_12 might improve knowledge retention and reduce the validation loss gap at B by allowing the model to dynamically adjust the number of passes based on the input.
+- *Risks:* The adaptive loop might increase the computational cost and could potentially lead to overfitting if not properly regularized.
+- *Estimated compute:* +5% params, +10% inference FLOPs
+- *Predicted gap at B:* -0.0100
+- *Observed:* block_12 grad = 1.49 [verified]; block_12 util = 1 [verified]
+- *Why it should help:* Introducing an adaptive loop around block_12 will improve knowledge retention and reduce the validation loss gap at B by allowing the model to dynamically adjust the number of passes based on the input.
+- *How the operation implements it:* Introducing an adaptive loop around block_12 will allow the model to dynamically adjust the number of passes based on the input, which can improve knowledge retention and reduce the validation loss gap at B.
+- *Prediction:* gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005
+- *Do the results support the reasoning?:* untested — evidence: 2 of 2 cited numbers verified; not tested (rejected before training)
+- **Outcome:** cand_059: rejected_t0 — invalid_spec (pre-check): OpError: operation 0 (make_loop_adaptive) failed: ValueError: no loop starts at block_12
+
+**Proposal 4** (new_graph)
+- *Reasoning:* The parent candidate (cand_055) has a high validation loss gap at B. Introducing a new graph with a more unconventional structure might help the model retain knowledge and improve performance. This new graph will include a feedback mechanism, an adaptive loop, and a skip connection to create a more complex and dynamic computation flow.
+- *Expected benefit:* Introducing a new graph with a feedback mechanism, an adaptive loop, and a skip connection will create a more complex and dynamic computation flow, which might improve knowledge retention and reduce the validation loss gap at B.
+- *Risks:* The new graph might be too complex and could lead to overfitting if not properly regularized. It might also increase the computational cost significantly.
+- *Estimated compute:* +10% params, +20% inference FLOPs
+- *Predicted gap at B:* -0.0200
+- *Observed:* block_12 grad = 1.49 [verified]; block_15 grad = 1.93 [verified]; block_10 grad = 1.88 [verified]
+- *Why it should help:* Introducing a new graph with a feedback mechanism, an adaptive loop, and a skip connection will create a more complex and dynamic computation flow, which might improve knowledge retention and reduce the validation loss gap at B.
+- *How the operation implements it:* Introducing a new graph with a feedback mechanism, an adaptive loop, and a skip connection will create a more complex and dynamic computation flow, which might improve knowledge retention and reduce the validation loss gap at B.
+- *Prediction:* gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005
+- *Do the results support the reasoning?:* untested — evidence: 3 of 3 cited numbers verified; not tested (rejected before training)
+- **Outcome:** cand_060: rejected_t0 — invalid_spec (pre-check): ValidationError: 160 validation errors for ArchitectureSpec
+nodes.0.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.0.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.0.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.0.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.0.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='embedding', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.1.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.1.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.1.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.1.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.1.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_0', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.2.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.2.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.2.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.2.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.2.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_1', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.3.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.3.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.3.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.3.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.3.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_2', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.4.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.4.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.4.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.4.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.4.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_3', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.5.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.5.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.5.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.5.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.5.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_4', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.6.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.6.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.6.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.6.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.6.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_5', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.7.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.7.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.7.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.7.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.7.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_6', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.8.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.8.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.8.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.8.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.8.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_7', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.9.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.9.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.9.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.9.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.9.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_8', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.10.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.10.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.10.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.10.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.10.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_9', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.11.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.11.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.11.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.11.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.11.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_10', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.12.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.12.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.12.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.12.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.12.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_11', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.13.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.13.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.14.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.14.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=2048, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.14.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.14.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.14.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.15.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.15.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.15.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.15.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.15.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_13', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.16.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.16.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.16.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.16.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.16.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_14', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.17.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.17.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.18.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.18.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=2048, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.18.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.18.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.18.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.19.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.19.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.19.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.19.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.19.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_16', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.20.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.20.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.20.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.20.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.20.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_17', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.21.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.21.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.21.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.21.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.21.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_18', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.22.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.22.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.22.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.22.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.22.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_19', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.23.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.23.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.23.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.23.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.23.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_20', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.24.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.24.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.24.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.24.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.24.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_21', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.25.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.25.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.25.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.25.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.25.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_22', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.26.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.26.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.26.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.26.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.26.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_23', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.27.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.27.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.27.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.27.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.27.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_24', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.28.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.28.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.28.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.28.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.28.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_25', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.29.hidden
+  Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.29.mlp
+  Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.29.heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.29.kv_heads
+  Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+nodes.29.inputs
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_26', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.0.from
+  Field required [type=missing, input_value={'src': 'block_12', 'dst': 'block_12_feedback'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.0.to
+  Field required [type=missing, input_value={'src': 'block_12', 'dst': 'block_12_feedback'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.0.src
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.0.dst
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12_feedback', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.1.from
+  Field required [type=missing, input_value={'src': 'block_12_feedback', 'dst': 'block_13'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.1.to
+  Field required [type=missing, input_value={'src': 'block_12_feedback', 'dst': 'block_13'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.1.src
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12_feedback', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.1.dst
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_13', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.2.from
+  Field required [type=missing, input_value={'src': 'block_15', 'dst': 'block_15_feedback'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.2.to
+  Field required [type=missing, input_value={'src': 'block_15', 'dst': 'block_15_feedback'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.2.src
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.2.dst
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_15_feedback', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.3.from
+  Field required [type=missing, input_value={'src': 'block_10', 'dst': 'block_12'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.3.to
+  Field required [type=missing, input_value={'src': 'block_10', 'dst': 'block_12'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+connections.3.src
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_10', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+connections.3.dst
+  Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+
 ## Rejected or repaired before training
 
 Only *mathematically invalid* counts against the architecture. Duplicates, formatting errors, misspecified operations, resource limits and engine limitations do not count toward a branch's rejection limit; misspecified proposals are repaired without changing their mechanism, the error goes back to the architect to reformulate, and they are re-tested when the engine gains the capability they need.
@@ -557,6 +1100,8 @@ Only *mathematically invalid* counts against the architecture. Duplicates, forma
 | cand_046 | cand_002 | add a parallel mlp branch block_15a from block_15 into block_15, MLP 1536 (starts with zero weight) | unsupported (repaired) | OpError: operation 0 (add_parallel_branch) failed: SpecError: connection graph contains a cycle (use `recurrence` for loops) | operation 0: a branch from block_15 back into its own input is self-feedback y = f(x + g(y)); expressed as add_feedback (2 unrolled passes, g starts at zero) -> valid | feedback edges across several blocks (single-block self-feedback is supported by add_feedback) |  |
 | cand_047 | cand_001 | run block_13 -> block_14 up to 2 times (shared weights, re-injecting the loop input, adaptive halting) | unsupported (repaired) | OpError: operation 0 (add_loop) failed: SpecError: loop chain broken: block_14 must take block_13 as its main input | operation 0: loop over the contiguous region block_13..block_14 (including block_13b, which sits between the named blocks) -> valid | loops over arbitrary subgraphs (side inputs produced inside the loop) |  |
 | cand_049 | cand_002 | remove block block_15; add a parallel mlp branch block_15a from block_14 into block_15, MLP 1536 (starts with zero weight) | incorrectly_specified (repaired) | OpError: operation 1 (add_parallel_branch) failed: ValueError: 'block_15' is not a node with inputs in this graph (nodes: block_0, block_1, block_2, block_3, block_4, block_5, block_6, block_7, block_8, block_9, block_10, block_11, block_12, block_13, block_14, block_15a, block_16, block_17, block_18, block_19, block_20, block_21, block_22, block_23, block_24, block_25, block_26, block_27) | operation 1: block_15 was removed by operation 0; its successor block_16 now takes that role -> valid |  |  |
+| cand_059 | cand_055 | make the loop starting at block_12 adaptive: each token learns how many passes to use (up to 2 passes) | incorrectly_specified | OpError: operation 0 (make_loop_adaptive) failed: ValueError: no loop starts at block_12 |  |  |  |
+| cand_060 | cand_055 |  | formatting_error | ValidationError: 160 validation errors for ArchitectureSpec nodes.0.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='embedding', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_0', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.2.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.2.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.2.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.2.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.2.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_1', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.3.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.3.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.3.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.3.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.3.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_2', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.4.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.4.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.4.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.4.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.4.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_3', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.5.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.5.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.5.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.5.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.5.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_4', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.6.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.6.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.6.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.6.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.6.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_5', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.7.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.7.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.7.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.7.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.7.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_6', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.8.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.8.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.8.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.8.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.8.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_7', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.9.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.9.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.9.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.9.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.9.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_8', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.10.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.10.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.10.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.10.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.10.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_9', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.11.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.11.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.11.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.11.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.11.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_10', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.12.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.12.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.12.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.12.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.12.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_11', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.13.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.13.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.14.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.14.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=2048, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.14.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.14.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.14.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.15.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.15.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.15.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.15.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.15.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_13', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.16.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.16.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.16.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.16.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.16.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_14', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.17.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1536, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.17.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.18.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1280, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.18.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=2048, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.18.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.18.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.18.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.19.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.19.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.19.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.19.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.19.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_16', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.20.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.20.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.20.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.20.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.20.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_17', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.21.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.21.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.21.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.21.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.21.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_18', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.22.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.22.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.22.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.22.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.22.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_19', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.23.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.23.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.23.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.23.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.23.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_20', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.24.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.24.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.24.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.24.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.24.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_21', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.25.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.25.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.25.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.25.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.25.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_22', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.26.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.26.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.26.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.26.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.26.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_23', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.27.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.27.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.27.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.27.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.27.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_24', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.28.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.28.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.28.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.28.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.28.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_25', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.29.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.29.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.29.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.29.kv_heads   Extra inputs are not permitted [type=extra_forbidden, input_value=8, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.29.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_26', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.0.from   Field required [type=missing, input_value={'src': 'block_12', 'dst': 'block_12_feedback'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.0.to   Field required [type=missing, input_value={'src': 'block_12', 'dst': 'block_12_feedback'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.0.src   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.0.dst   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12_feedback', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.1.from   Field required [type=missing, input_value={'src': 'block_12_feedback', 'dst': 'block_13'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.1.to   Field required [type=missing, input_value={'src': 'block_12_feedback', 'dst': 'block_13'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.1.src   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12_feedback', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.1.dst   Extra inputs are not permitted [type=extra_forbidden, input_value='block_13', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.2.from   Field required [type=missing, input_value={'src': 'block_15', 'dst': 'block_15_feedback'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.2.to   Field required [type=missing, input_value={'src': 'block_15', 'dst': 'block_15_feedback'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.2.src   Extra inputs are not permitted [type=extra_forbidden, input_value='block_15', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.2.dst   Extra inputs are not permitted [type=extra_forbidden, input_value='block_15_feedback', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.3.from   Field required [type=missing, input_value={'src': 'block_10', 'dst': 'block_12'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.3.to   Field required [type=missing, input_value={'src': 'block_10', 'dst': 'block_12'}, input_type=dict]     For further information visit https://errors.pydantic.dev/2.14/v/missing connections.3.src   Extra inputs are not permitted [type=extra_forbidden, input_value='block_10', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden connections.3.dst   Extra inputs are not permitted [type=extra_forbidden, input_value='block_12', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden |  |  |  |
 
 ## Candidate details
 
@@ -2170,3 +2715,84 @@ Seed gaps at C: -0.0076, -0.0001, -0.0002 — not validated
 | A: right after the change | 2.4480 | 2.3989 | +0.0490 | — | — |
 | B: after short healing | 2.4103 | 2.3864 | +0.0239 | +0.0239 | +0.0113 |
 | C: after extended training | 2.3870 | 2.3752 | +0.0118 | +0.0120 | -0.0119 |
+
+#### cand_057
+
+![architecture of cand_057](charts/arch_cand_057.svg)
+
+**Changes the architect made:**
+
+- self-feedback on block_15: new mlp block block_15_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+
+**Exact structural difference from the parent:**
+
+- added block block_15_feedback: mlp, hidden 1280, MLP 1536
+- self-feedback on block_15 via block_15_feedback, 2 passes
+
+| | |
+|---|---|
+| Parent | cand_055 |
+| Status | rejected — gap at B -0.0003 (threshold 0.0038) |
+| Weight migration | exact |
+| Parameters | 598,348,032 (+0.4% vs original) |
+| Inference FLOPs/token | 1.346 G (+3.3% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 26,979 tokens/s |
+| Cost | $0.161 |
+| Observed | block_15 grad = 1.93 [verified]; block_15 util = 0.992 [verified] |
+| Why it should help | Adding a feedback mechanism to block_15 will improve knowledge retention and reduce the validation loss gap at B by allowing the model to refine its outputs iteratively. |
+| How the operation implements it | Adding a feedback mechanism to block_15 will allow the model to refine its outputs iteratively, which can improve knowledge retention and reduce the validation loss gap at B. |
+| Prediction | gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005 |
+| Do the results support the reasoning? | no — evidence: 2 of 2 cited numbers verified; refuted: gap_B = -0.0003 (predicted < -0.0050); predicted gap at B -0.0100, measured -0.0003 |
+| Why | no_effect (architecture): started level (-0.0001) and stayed level (-0.0003): the new structure was not used enough to matter in this many tokens |
+| Measured on GPU | 134,670 inference tokens/s, 4.4 GB peak |
+| Novelty | 0.336 vs original (mechanisms 0.2326, topology 0.4384; active mechanisms only) |
+| Lineage depth | 2 generations, 9 accumulated changes |
+| Cumulative | vs original +0.0853; vs unchanged model on the lineage's compute +0.1001 (+4.20%); inference FLOPs +2.8% vs original |
+| Mechanism activity | feedback:block_15=0.01 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.4952 | 2.4953 | -0.0001 | — | — |
+| B: after short healing | 2.4842 | 2.4845 | -0.0003 | -0.0003 | +0.0853 |
+| C: after extended training | not reached | | | | |
+
+#### cand_058
+
+![architecture of cand_058](charts/arch_cand_058.svg)
+
+**Changes the architect made:**
+
+- add a skip connection block_10 -> block_12 (starts with zero weight)
+
+**Exact structural difference from the parent:**
+
+- inputs of block_12: block_11 -> block_11+block_10 (weighted)
+
+| | |
+|---|---|
+| Parent | cand_055 |
+| Status | rejected — gap at B -0.0002 (threshold 0.0038) |
+| Weight migration | exact |
+| Parameters | 593,759,234 (-0.4% vs original) |
+| Inference FLOPs/token | 1.305 G (+0.2% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 27,924 tokens/s |
+| Cost | $0.127 |
+| Observed | block_10 grad = 1.88 [verified]; block_12 grad = 1.49 [verified] |
+| Why it should help | Adding a skip connection from block_10 to block_12 will improve knowledge retention and reduce the validation loss gap at B by allowing gradients to flow more effectively. |
+| How the operation implements it | Adding a skip connection from block_10 to block_12 will allow gradients to flow more effectively, which can improve knowledge retention and reduce the validation loss gap at B. |
+| Prediction | gap_B < -0.005; validates if: gap_B < -0.005; invalidates if: gap_B >= -0.005 |
+| Do the results support the reasoning? | no — evidence: 2 of 2 cited numbers verified; refuted: gap_B = -0.0002 (predicted < -0.0050); predicted gap at B -0.0050, measured -0.0002 |
+| Why | no_effect (architecture): started level (-0.0001) and stayed level (-0.0002): the new structure was not used enough to matter in this many tokens |
+| Measured on GPU | 139,941 inference tokens/s, 4.3 GB peak |
+| Novelty | 0.257 vs original (mechanisms 0.0917, topology 0.4225; active mechanisms only) |
+| Lineage depth | 2 generations, 9 accumulated changes |
+| Cumulative | vs original +0.0853; vs unchanged model on the lineage's compute +0.1002 (+4.20%); inference FLOPs -0.4% vs original |
+| Mechanism activity | merge:block_12:block_10=0.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.4952 | 2.4953 | -0.0001 | — | — |
+| B: after short healing | 2.4843 | 2.4845 | -0.0002 | -0.0002 | +0.0853 |
+| C: after extended training | not reached | | | | |
