@@ -488,7 +488,54 @@ Candidates proposed before this change show "untested".
 
 **Spending:** exploration $17.35 of $35, architect $1.50 of $4. No validated winner yet.
 
-## 27. Next
+## 27. Exploration finished
+
+**How it ended:** the search stopped because the architect's allowance ran out (each call reserves up to $0.40, and $0.29 was left). Confirmation, freezing, consolidation, the baseline and final evaluation were not started.
+
+**Spending (ledger):**
+- exploration: $32.41 of $35
+- architect: $3.71 of $4
+- the protected pots are untouched
+- Modal's own bill was $29.88 when last checked, against a ledger total of $34.62 at that point; the ledger is conservative
+
+**Totals:**
+- 65 candidates proposed; 45 reached training
+- 20 rejected before training, mostly repaired or re-tested later
+- outcomes of the trained ones:
+  - 17 no effect
+  - 11 architecture worse
+  - 9 healing incomplete (still closing the gap when stopped)
+  - 1 transplant damage
+  - 2 improved (promoted)
+- 9 candidates were kept as exploratory parents
+
+**Validated winner — cand_061** (branch x1, from cand_056): remove cand_056's adaptive loop and add a skip connection from block 10 to block 12.
+- beats its parent's control at C on 3 seeds: −0.0071, −0.0075, −0.0072
+- its hypothesis was confirmed: predicted gap at B below −0.005, measured −0.0059; all three cited numbers verified
+- **cumulatively, it is not better than the original:** against the unchanged Qwen3 trained on the same total tokens it is +0.0012 at matched compute, with the same inference FLOPs
+- the win is mostly undoing the parent's harmful loop; the remaining structure (original + one skip) performs on par with the original
+
+**cand_037** (retest of cand_004): promoted on one seed (−0.0076), not validated on two more (−0.0001, −0.0002).
+
+**Research targets:** neither was met by any candidate (−5% loss at matched compute, or −20% inference compute at comparable quality). The best cumulative results were:
+- cand_037: +0.0001
+- cand_048: +0.0002
+- cand_061: +0.0012
+
+All of these are within noise of the unchanged model.
+
+**Hypothesis records** (proposals with cited evidence): 6 supported, 11 refuted, 5 untested.
+
+**Failures of our own during this stage, all fixed:**
+- about 55 empty cycles: one rejection message embedded a 31k-character spec and pushed the architect prompt past its 32k context
+- architect replies cut off by an oversized prompt
+- several resume gaps (revisits, interrupted replication)
+- benchmark runs on full test sets
+- runtime limits that were too tight
+
+The empty cycles used about $1.30 of the architect ledger; the actual L40S charge was much lower. Nothing was spent outside the approved pots.
+
+## 28. Next
 
 Apply this round on the MacBook, then resume:
 1. reattach to cand_009
