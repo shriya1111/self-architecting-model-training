@@ -1370,7 +1370,20 @@ class Search:
         return improved, tested, invalid, failed
 
     def finish_incomplete(self) -> None:
-        """Candidates left mid-evaluation by an interrupted step (e.g. a revisit) are completed."""
+        """Candidates left mid-evaluation by an interrupted step (e.g. a revisit) are completed,
+        including a promoted candidate whose seed replication was interrupted."""
+        thr = self.state.get("threshold") or 0.0
+        for c in self.archive.all():
+            if c.status == "promoted" and "seed_gaps_C" not in c.evaluations and self.can_afford_t1():
+                self.log(f"{c.id}: finishing its interrupted seed replication")
+                c = self.replicate(c)
+                c.evaluations["diagnosis"] = diagnose(c, thr)
+                c.evaluations["role"] = self.role_of(c)
+                self.record_hypothesis(c)
+                self.archive.put(c, "decision")
+                self.log(f"{c.id}: {c.status} - {c.status_reason}")
+                if c.branch in self.state["branches"]:
+                    self.branch_improved(c.branch, c)
         for c in self.archive.all():
             if (c.parent_ids and c.status in ("proposed", "training", "trained") and c.tier != "T0"
                     and not c.id.startswith("ctl_") and self.can_afford_t1()):
