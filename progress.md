@@ -535,11 +535,13 @@ All of these are within noise of the unchanged model.
 
 The empty cycles used about $1.30 of the architect ledger; the actual L40S charge was much lower. Nothing was spent outside the approved pots.
 
-## 28. Next
+## 28. Next (waiting for your decision)
 
-Apply this round on the MacBook, then resume:
-1. reattach to cand_009
-2. run the $3 adaptive validation
-3. run exploration until the budget or search progress stops it
+Exploration is done. The next stages are confirmation, freezing, consolidation, the matched baseline and final evaluation; they use the confirmation ($15) and protected pots and have not been started.
 
-Reports are pushed to GitHub after every cycle.
+**Choice for the freeze:**
+- **cand_061** is validated against its parent but only on par with the original model.
+- Under the plan's rule, that means either:
+  - keep the original architecture and report a negative result for this budget, or
+  - carry cand_061 forward and say that it is on par, not better
+- More exploration would need budget moved from the reserve, which is your decision.
