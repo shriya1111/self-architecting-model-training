@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-12 00:46 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-12 00:59 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $32.05 of $150.
+Spent $32.91 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -40,7 +40,7 @@ Spent $32.05 of $150.
 
 - **Validated winners:** none yet
 - **Winner candidates (not yet validated):** cand_037
-- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054
+- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054, cand_056
 - **Pareto frontier** (gap, FLOPs, novelty): cand_037, cand_040, cand_041, cand_043, cand_053
 
 ## Candidates
@@ -104,6 +104,8 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 | cand_052 | add a parallel mlp branch block_13a from block_13 into block_14, MLP 1536 (starts with zero weight) | attention-only blocks, MLP-only blocks | 0.53 | 4 | 100.9% | -0.0001 | +0.0000 | +0.4004 | +17.93% | — | rejected |
 | cand_053 | self-feedback on block_15: new mlp block block_15a, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | attention-only blocks, MLP-only blocks | 0.53 | 4 | 102.0% | -0.0001 | -0.0007 | +0.3997 | +17.89% | — | rejected |
 | cand_054 | run block_13 -> block_14 up to 2 times (shared weights, re-injecting the loop input) | recurrence, attention-only blocks, MLP-only blocks | 0.58 | 4 | 107.0% | +0.0149 | +0.0041 | +0.4045 | +18.09% | — | exploratory_parent |
+| cand_055 | change the residual width of block_12, block_13, block_14 to 1280; set the MLP of block_12 to 1536 neurons; set the MLP of block_13 to 2048 neurons; set the MLP of block_14 to 1536 neurons; change the residual width of block_15, block_16, block_17 to 1280; set the MLP of block_15 to 1536 neurons; set the MLP of block_16 to 2048 neurons; set the MLP of block_17 to 1536 neurons | heterogeneous widths | 0.26 | 1 | 99.4% | +0.1089 | — | +0.0964 | +4.56% | — | rejected |
+| cand_056 | run block_12 up to 2 times (shared weights, adaptive halting) | recurrence, adaptive halting | 0.17 | 1 | 102.7% | +0.0239 | +0.0118 | -0.0119 | +0.50% | — | exploratory_parent |
 
 ## Architect calls
 
@@ -520,6 +522,10 @@ type
 ### Call 14 — parent cand_041 ($0.298, 408 s)
 
 ### Call 15 — parent root ($0.130, 172 s)
+
+### Call 16 — parent root ($0.075, 95 s)
+
+### Call 17 — parent root ($0.092, 120 s)
 
 ## Rejected or repaired before training
 
@@ -2067,3 +2073,96 @@ Seed gaps at C: -0.0076, -0.0001, -0.0002 — not validated
 | A: right after the change | 2.9128 | 2.8617 | +0.0511 | — | — |
 | B: after short healing | 2.8665 | 2.8516 | +0.0149 | +0.0156 | +0.4676 |
 | C: after extended training | 2.8034 | 2.7993 | +0.0041 | +0.0043 | +0.4045 |
+
+#### cand_055
+
+![architecture of cand_055](charts/arch_cand_055.svg)
+
+**Changes the architect made:**
+
+- change the residual width of block_12, block_13, block_14 to 1280
+- set the MLP of block_12 to 1536 neurons
+- set the MLP of block_13 to 2048 neurons
+- set the MLP of block_14 to 1536 neurons
+- change the residual width of block_15, block_16, block_17 to 1280
+- set the MLP of block_15 to 1536 neurons
+- set the MLP of block_16 to 2048 neurons
+- set the MLP of block_17 to 1536 neurons
+
+**Exact structural difference from the parent:**
+
+- block_12: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 1536
+- block_13: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 2048
+- block_14: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 1536
+- block_15: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 1536
+- block_16: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 2048
+- block_17: hidden_dim 1024 -> 1280, intermediate_dim 3072 -> 1536
+- inputs of block_15: block_14 -> block_14 with projection
+
+| | |
+|---|---|
+| Parent | root |
+| Status | rejected — knowledge retention below tolerance at B |
+| Weight migration | approximate |
+| Parameters | 592,448,512 (-0.6% vs original) |
+| Inference FLOPs/token | 1.302 G (-0.6% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 27,890 tokens/s |
+| Cost | $0.129 |
+| Observed | block_12 util = 0.997 [verified] — block_12 has high neuron utilization; block_13 util = 1.0 [verified] — block_13 has full neuron utilization; block_14 util = 0.98 [verified] — block_14 has high neuron utilization; block_15 util = 0.918 [verified] — block_15 has high neuron utilization; block_16 util = 0.986 [verified] — block_16 has high neuron utilization; block_17 util = 0.782 [verified] — block_17 has moderate neuron utilization |
+| Why it should help | Alternating attention and MLP blocks with different hidden dimensions may lead to better gradient flow and utilization of the network. |
+| How the operation implements it | By varying the hidden dimensions and alternating between attention and MLP blocks, we encourage diverse feature transformations and prevent over-reliance on a single type of block. This promotes better gradient flow and improves utilization of all parts of the network. |
+| Prediction | gap_B < -0.0015; validates if: the new structure improves validation loss after healing; invalidates if: the new structure does not improve validation loss after healing |
+| Do the results support the reasoning? | no — evidence: 6 of 6 cited numbers verified; refuted: gap_B = +0.1089 (predicted < -0.0015); predicted gap at B -0.0015, measured +0.1089 |
+| Why | architecture_worse (architecture): started +0.2072 behind and stopped catching up (+0.1089): the structure (or its transplant) is not recovering |
+| Measured on GPU | 139,578 inference tokens/s, 4.3 GB peak |
+| Novelty | 0.257 vs original (mechanisms 0.0917, topology 0.4225; active mechanisms only) |
+| Lineage depth | 1 generations, 8 accumulated changes |
+| Cumulative | vs original +0.0964; vs unchanged model on the lineage's compute +0.1089 (+4.56%); inference FLOPs -0.6% vs original |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.6062 | 2.3989 | +0.2072 | — | — |
+| B: after short healing | 2.4953 | 2.3864 | +0.1089 | +0.1089 | +0.0964 |
+| C: after extended training | not reached | | | | |
+
+#### cand_056
+
+![architecture of cand_056](charts/arch_cand_056.svg)
+
+**Changes the architect made:**
+
+- run block_12 up to 2 times (shared weights, adaptive halting)
+
+**Exact structural difference from the parent:**
+
+- new loop over block_12 x2 (shared weights)
+
+| | |
+|---|---|
+| Parent | root |
+| Status | rejected — gap at C +0.0118 not beyond threshold 0.0038 |
+| Weight migration | approximate |
+| Parameters | 596,050,945 (+0.0% vs original) |
+| Inference FLOPs/token | 1.345 G (+2.7% vs parent) |
+| Training tokens | 6,029,312 |
+| Throughput | 27,241 tokens/s |
+| Cost | $0.564 |
+| Observed | block_12 util = 0.997 [verified] — block_12 has high neuron utilization; block_12 grad = 1.8 [verified] — block_12 has moderate gradient norm; block_12 mlp = 0.154 [verified] — block_12 has low MLP residual contribution |
+| Why it should help | An adaptive loop with a small number of passes may allow the network to dynamically adjust computation per token, improving efficiency and performance. |
+| How the operation implements it | By introducing an adaptive loop, the network can learn to use fewer passes for simpler tokens and more for complex ones, reducing redundant computation and improving efficiency. |
+| Prediction | gap_B < -0.001; validates if: the adaptive loop improves validation loss after healing; invalidates if: the adaptive loop does not improve validation loss after healing |
+| Do the results support the reasoning? | no — evidence: 3 of 3 cited numbers verified; refuted: gap_B = +0.0239 (predicted < -0.0010); predicted gap at B -0.0010, measured +0.0239 |
+| Why | healing_incomplete (healing): weight transplant cost +0.0490; 76% recovered and still closing (+0.0118 at the last point) - inconclusive, needs longer healing |
+| Measured on GPU | 136,660 inference tokens/s, 4.6 GB peak |
+| Healing check | transplant cost +0.0490 at A, recovered to +0.0239 at B: extended to C before judging the architecture |
+| Novelty | 0.175 vs original (mechanisms 0.1852, topology 0.1639; active mechanisms only) |
+| Lineage depth | 1 generations, 1 accumulated changes |
+| Cumulative | vs original -0.0119; vs unchanged model on the lineage's compute +0.0120 (+0.50%); inference FLOPs +2.7% vs original |
+| Mechanism activity | loop:block_12=1.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.4480 | 2.3989 | +0.0490 | — | — |
+| B: after short healing | 2.4103 | 2.3864 | +0.0239 | +0.0239 | +0.0113 |
+| C: after extended training | 2.3870 | 2.3752 | +0.0118 | +0.0120 | -0.0119 |
