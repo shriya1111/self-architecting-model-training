@@ -716,3 +716,12 @@ def test_weak_prediction_is_only_partly_supported():
                         proposal={"predicted_val_loss_delta": -0.005,
                                   "prediction": {"metric": "gap_B", "comparison": "<", "threshold": 0.0038}})
     assert judge(c, None, {})["reasoning_supported"].startswith("partly")
+
+
+def test_every_module_compiles():
+    import pathlib
+    import py_compile
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for f in root.rglob("*.py"):
+        if ".venv" not in f.parts and "runs" not in f.parts:
+            py_compile.compile(str(f), doraise=True)

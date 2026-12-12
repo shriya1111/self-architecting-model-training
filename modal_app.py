@@ -123,11 +123,11 @@ def architect_response_path(job_id: str) -> str:
 ARCHITECT_IDLE_S = 10  # the architect GPU shuts down 10 s after a call (billed by the ledger)
 
 
-@app.cls(image=architect_image, gpu="L40S", cpu=ARCHITECT_CPU_CORES, memory=ARCHITECT_MEM_MB,
-         volumes={"/vol": vol}, timeout=1800, scaledown_window=ARCHITECT_IDLE_S)
 ARCHITECT_CONTEXT = 32768   # Qwen3-14B's native context window
 
 
+@app.cls(image=architect_image, gpu="L40S", cpu=ARCHITECT_CPU_CORES, memory=ARCHITECT_MEM_MB,
+         volumes={"/vol": vol}, timeout=1800, scaledown_window=ARCHITECT_IDLE_S)
 class ArchitectLLM:
     model: str = modal.parameter(default="Qwen/Qwen3-14B")
 
