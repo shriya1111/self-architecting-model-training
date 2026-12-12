@@ -459,7 +459,36 @@ Candidates proposed before this change show "untested".
 
 **Reports:** a new section, "Rejected or repaired before training", lists class, exact error, repair, required extension and revisit status. Self-feedback appears in the diagrams and structural differences.
 
-## 26. Next
+## 26. Results after the new pre-training analysis (cycle 4, revisits)
+
+**Revisits of proposals that failed before training**, re-tested with engine version 3:
+- **cand_045** (retest of cand_020, chained weight sharing):
+  - making blocks 12–14 reuse block_15's weights cost +4.45 right after the change
+  - after healing it was +0.55 at B and +0.196 at C
+  - the mechanism is valid but loses most of what those blocks had learned; rejected as healing incomplete
+- **cand_046** (retest of cand_023, self-feedback on block_15 inside the loop): level with its control (−0.0002 at C). The feedback stayed almost unused at this training length.
+- **cand_044** (retest of cand_007, width change split by current width): +0.0016 at C, no effect.
+- **cand_047** (retest of cand_030, loop over 13 → 13b → 14): +0.059 at A, recovered to +0.0046 at C and still closing.
+- **cand_037** (retest of cand_004, "mlp-only" spelling): replace the inserted block 13b with a parallel MLP branch from block 13 into block 14.
+  - −0.0076 at C, twice the screening threshold, so it was promoted
+  - two more seeds on other data windows gave −0.0001 and −0.0002, so it was **not validated**
+  - the first result was most likely noise in that single comparison; replication worked as intended
+
+**Hypothesis records** (proposals made after section 24):
+- cand_036 and cand_038: all three cited telemetry numbers verified; predictions refuted (+0.051 and +0.036 at B, predicted < +0.0038).
+- cand_039: prediction supported, but only because the architect predicted "no worse than the threshold".
+- cand_040 and cand_041: one of their two cited numbers could not be found in the telemetry; predictions refuted.
+
+**Fixes in this round:**
+- the per-cycle revisit queue is saved, so pauses can't skip or duplicate retests
+- candidates interrupted mid-evaluation are finished on resume
+- a promoted candidate's interrupted seed replication is finished on resume
+- engine-limited proposals get priority among revisits
+- valid revisits beyond the per-cycle limit stay queued for the next cycle
+
+**Spending:** exploration $17.35 of $35, architect $1.50 of $4. No validated winner yet.
+
+## 27. Next
 
 Apply this round on the MacBook, then resume:
 1. reattach to cand_009
