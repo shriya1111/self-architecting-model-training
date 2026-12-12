@@ -125,6 +125,9 @@ ARCHITECT_IDLE_S = 10  # the architect GPU shuts down 10 s after a call (billed 
 
 @app.cls(image=architect_image, gpu="L40S", cpu=ARCHITECT_CPU_CORES, memory=ARCHITECT_MEM_MB,
          volumes={"/vol": vol}, timeout=1800, scaledown_window=ARCHITECT_IDLE_S)
+ARCHITECT_CONTEXT = 32768   # Qwen3-14B's native context window
+
+
 class ArchitectLLM:
     model: str = modal.parameter(default="Qwen/Qwen3-14B")
 
@@ -133,7 +136,7 @@ class ArchitectLLM:
         from vllm import LLM
         # weights come from the volume (pre-downloaded by a CPU job); eager mode skips CUDA-graph
         # capture, which shortens every cold start since the GPU is shut down between calls
-        self.llm = LLM(model=self.model, max_model_len=24576, gpu_memory_utilization=0.90,
+        self.llm = LLM(model=self.model, max_model_len=ARCHITECT_CONTEXT, gpu_memory_utilization=0.90,
                        enforce_eager=True, download_dir="/vol/hf/hub")
 
     @modal.method()
@@ -144,6 +147,13 @@ class ArchitectLLM:
         from vllm import SamplingParams
         t0 = time.time()
         constrained = False
+        # the reply must fit beside the prompt: cap it to the room left in the context window
+        n_prompt = len(self.llm.get_tokenizer().apply_chat_template(messages, tokenize=True,
+                                                                     add_generation_prompt=True))
+        room = ARCHITECT_CONTEXT - n_prompt - 32
+        if room < 2048:
+            raise ValueError(f"prompt of {n_prompt} tokens leaves only {room} for the reply")
+        max_tokens = min(max_tokens, room)
         params = SamplingParams(temperature=temperature, max_tokens=max_tokens)
         if json_schema:
             try:  # schema-constrained decoding: the output must match the proposal schema
@@ -165,7 +175,8 @@ class ArchitectLLM:
         o = out[0]
         result = {"job_id": job_id, "model": self.model, "text": o.outputs[0].text, "constrained": constrained,
                   "seconds": time.time() - t0, "finished": time.time(),
-                  "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids)}
+                  "prompt_tokens": len(o.prompt_token_ids), "completion_tokens": len(o.outputs[0].token_ids),
+                  "max_tokens": max_tokens, "finish_reason": o.outputs[0].finish_reason}
         if job_id:
             # persist the proposals and reasoning on the volume before the container can shut down
             os.makedirs(ARCHITECT_DIR, exist_ok=True)

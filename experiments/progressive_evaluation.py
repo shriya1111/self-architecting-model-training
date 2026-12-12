@@ -1216,6 +1216,7 @@ class Search:
                     or not self.can_afford_t1():
                 self.log("exploration allocation exhausted (or candidate cap reached)")
                 break
+            self.state["stalled_cycles"] = self.count_stalled_cycles()
             if self.state.get("stalled_cycles", 0) >= self.cfg.stall_cycles:
                 self.log(f"no new winner or exploratory parent in {self.cfg.stall_cycles} cycles: search stopped")
                 break
@@ -1299,6 +1300,7 @@ class Search:
                     if proposals is None:   # architect budget exhausted
                         return
                 improved, tested, invalid, failed_t0 = self.run_proposals(proposals, parent, b, kind, plan)
+                plan["tested"] = tested or invalid
                 # validation errors go back to the architect once per branch and cycle, to reformulate
                 if (failed_t0 or "reformulation" in plan) and self.cfg.reformulate and self.can_afford_t1():
                     rplan = plan.setdefault("reformulation", {})
@@ -1320,6 +1322,7 @@ class Search:
                             rplan["unsupported_recorded"] = True
                         i2, t2_, inv2, _ = self.run_proposals(rprops, parent, b, kind, plan)
                         improved, tested, invalid = improved or i2, tested or t2_, invalid or inv2
+                        plan["tested"] = tested or invalid
                 st = br[b]
                 if improved:
                     st["stale"] = 0
@@ -1334,7 +1337,7 @@ class Search:
                     self.log(f"{kind} branch {b} closed after {st['stale']} generations without improvement")
                 self._save_state()
             self.state["cycle"] = cycle  # only a fully finished cycle counts
-            self.state["stalled_cycles"] = 0 if progress else self.state.get("stalled_cycles", 0) + 1
+            self.state["stalled_cycles"] = self.count_stalled_cycles()
             self.pareto()
             self._save_state()
             if self.on_cycle_end:
@@ -1371,6 +1374,34 @@ class Search:
             if c.evaluations.get("role") in ("validated_winner", "winner_candidate", "exploratory_parent"):
                 plan["progress"] = True
         return improved, tested, invalid, failed
+
+    def count_stalled_cycles(self) -> int:
+        """Finished cycles since the last one with a new winner or exploratory parent, counting only
+        cycles in which something was actually tested: a cycle lost to architect formatting errors,
+        duplicates or engine limits does not bring the search closer to stopping."""
+        plans = self.state.get("cycle_plans", {})
+        by_cycle: dict[int, list] = {}
+        for k, p in plans.items():
+            by_cycle.setdefault(int(k.split("/")[0]), []).append(p)
+        stalled = 0
+        for cyc in range(self.state.get("cycle", 0), 0, -1):
+            ps = by_cycle.get(cyc, [])
+            if any(p.get("progress") for p in ps):
+                break
+            tested = any(self.plan_tested(p) for p in ps)
+            rv = self.state.get(f"revisits/{cyc}")
+            tested = tested or (isinstance(rv, dict) and bool(rv.get("queued")))
+            if tested:
+                stalled += 1
+        return stalled
+
+    def plan_tested(self, plan: dict) -> bool:
+        if "tested" in plan:
+            return bool(plan["tested"])
+        props = list(plan.get("proposals") or []) + list((plan.get("reformulation") or {}).get("proposals") or [])
+        cores = {self.proposal_core(p) for p in props}
+        return any(c.status not in ("rejected_t0", "proposed") and c.proposal and
+                   self.proposal_core(c.proposal) in cores for c in self.archive.all())
 
     def finish_incomplete(self) -> None:
         """Candidates left mid-evaluation by an interrupted step (e.g. a revisit) are completed,

@@ -129,6 +129,14 @@ def block_table(spec: ArchitectureSpec) -> list[str]:
     return rows
 
 
+def graph_extras(spec: ArchitectureSpec) -> dict:
+    """What the block table does not show: loops, feedback and the output (the full spec is not sent)."""
+    return {"loops": [{"blocks": r.blocks, "iterations": r.iterations, "share_weights": r.share_weights,
+                       "reinject_input": r.reinject_input, "adaptive": r.adaptive} for r in spec.recurrence],
+            "feedback": [f.model_dump() for f in spec.feedback],
+            "output": spec.output.model_dump(), "embedding_dim": spec.embedding.dim}
+
+
 def compact_spec(spec: ArchitectureSpec) -> str:
     return yaml.safe_dump(spec.to_dict(), sort_keys=False, width=120)
 
@@ -191,13 +199,13 @@ class ModalArchitect:
             "objective": context.get("objective"),
             "operations": ops_reference(),
             "blocks": block_table(ArchitectureSpec.from_dict(parent.spec)),
-            "parent_spec_yaml": compact_spec(ArchitectureSpec.from_dict(parent.spec)),
+            "graph_extras": graph_extras(ArchitectureSpec.from_dict(parent.spec)),
             "parent_measurements": {"params": parent.params,
                                     "inference_flops_per_token": parent.inference_flops_per_token,
                                     "points": {p: {"gap": pp.gap, "status": pp.status}
                                                for p, pp in parent.points.items()}},
             "telemetry": telemetry,
-            "experiment_archive": archive_summary(archive),
+            "experiment_archive": archive_summary(archive, limit=20),
             "lessons_so_far": context.get("lessons", []),
             "other_active_branches": context.get("branches", []),
             "remaining_resources": context.get("remaining", {}),
