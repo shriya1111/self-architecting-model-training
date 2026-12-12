@@ -1374,15 +1374,21 @@ class Search:
         engine version; those that now pass are queued as new candidates (linked by revisit_of)."""
         from evolution.t0_analysis import ENGINE_VERSION, classify
         queued = []
-        for c in self.archive.all():
+        rank = {"unsupported": 0, "incorrectly_specified": 1, "formatting_error": 2}
+        def prio(c):
+            a = c.evaluations.get("t0_analysis") or classify(c.status_reason or "")
+            return rank.get(a.get("class"), 9)
+        for c in sorted(self.archive.all(), key=prio):   # engine limitations first
             if c.status != "rejected_t0" or not c.proposal or c.proposal.get("revisit_of"):
                 continue
             a = c.evaluations.get("t0_analysis") or {**classify(c.status_reason or ""), "engine_version": 1}
             if a.get("class") not in ("incorrectly_specified", "unsupported", "formatting_error"):
                 continue
-            checked = (c.evaluations.get("revisit") or {}).get("engine_version", a.get("engine_version", 1))
-            if checked >= ENGINE_VERSION and (c.evaluations.get("revisit") or a.get("engine_version") == ENGINE_VERSION):
-                continue   # already checked against this engine
+            rv = c.evaluations.get("revisit") or {}
+            checked = rv.get("engine_version", a.get("engine_version", 1))
+            if checked >= ENGINE_VERSION and rv.get("result") != "valid" and \
+                    (rv or a.get("engine_version") == ENGINE_VERSION):
+                continue   # already found still failing with this engine
             if any((o.proposal or {}).get("revisit_of") == c.id for o in self.archive.all()):
                 continue
             d = {k: v for k, v in c.proposal.items() if k in Proposal.model_fields}
@@ -1393,7 +1399,7 @@ class Search:
             if not r.ok:
                 prop2, r, _, _ = self.analyse_and_repair(prop, r)
             c.evaluations["revisit"] = {"engine_version": ENGINE_VERSION, "result": "valid" if r.ok else r.reason}
-            self.archive.put(c, "revisit_check")
+            self.archive.put(c, "revisit_check")   # valid ones not taken now stay queued for the next cycle
             if r.ok and len(queued) < limit:
                 queued.append((c, prop))
                 self.log(f"{c.id} (rejected before training: {a.get('class')}) now passes with engine "
