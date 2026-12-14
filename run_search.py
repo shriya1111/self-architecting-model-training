@@ -325,10 +325,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--stage", default="all",
-                    choices=["ledger", "reconcile", "setup", "data", "calibrate", "diagnose", "explore", "confirm", "freeze", "consolidate",
+                    choices=["ledger", "transfer", "reconcile", "setup", "data", "calibrate", "diagnose", "explore", "confirm", "freeze", "consolidate",
                              "baseline", "final", "report", "all"])
     ap.add_argument("--apply", action="store_true",
                     help="with --stage reconcile: correct unreconciled charges from Modal's bill")
+    ap.add_argument("--from-pot", help="with --stage transfer: pot to take money from")
+    ap.add_argument("--to-pot", help="with --stage transfer: pot to give it to")
+    ap.add_argument("--amount", type=float, help="with --stage transfer: dollars to move")
+    ap.add_argument("--reason", default="", help="with --stage transfer: recorded in the ledger")
     ap.add_argument("--max-minutes", type=float, default=None,
                     help="pause (exit code 3) after this many minutes; remote jobs keep running")
     args = ap.parse_args(argv)
@@ -372,6 +376,14 @@ def _run_stages(args, cfg, s):
                 s.register_root(path, spec)
         elif st == "ledger":
             print(json.dumps(ledger_status(s), indent=1))
+        elif st == "transfer":
+            # an audited move between pots; protected pots refuse until the final phase
+            if not (args.from_pot and args.to_pot and args.amount and args.amount > 0):
+                raise SystemExit("--stage transfer needs --from-pot, --to-pot and a positive --amount")
+            s.ledger.transfer(args.from_pot, args.to_pot, args.amount, args.reason or "transfer")
+            s.log(f"budget: moved ${args.amount:.2f} from {args.from_pot} to {args.to_pot} ({args.reason})")
+            s._save_state()
+            print(json.dumps({k: v for k, v in ledger_status(s).items() if k == "pots"}, indent=1))
         elif st == "reconcile":
             print(json.dumps(reconcile(cfg, s, apply=args.apply), indent=1, default=str))
         elif st == "data":
