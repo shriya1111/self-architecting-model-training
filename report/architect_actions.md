@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-13 21:21 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-13 21:34 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $44.36 of $150.
+Spent $45.23 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -40,7 +40,7 @@ Spent $44.36 of $150.
 
 - **Validated winners:** cand_061, cand_078
 - **Winner candidates (not yet validated):** cand_037
-- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054, cand_056, cand_057, cand_070, cand_071, cand_072, cand_073
+- **Exploratory parents (unconventional, still viable):** cand_016, cand_018, cand_029, cand_034, cand_044, cand_047, cand_054, cand_056, cand_057, cand_070, cand_071, cand_072, cand_073, cand_082, cand_083, cand_085
 - **Pareto frontier** (gap, FLOPs, novelty): cand_037, cand_040, cand_041, cand_043, cand_053, cand_061, cand_078
 
 ## Candidates
@@ -131,6 +131,10 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 | cand_079 | add a parallel mlp branch block_12a from block_12 into block_13, width 1024, MLP 1536 (starts with zero weight) | recurrence, adaptive halting | 0.18 | 2 | 100.7% | -0.0001 | — | -0.0119 | +0.48% | — | rejected |
 | cand_080 | set the MLP of block_27 to 2048 neurons; change the residual width of block_12 to 1536 | recurrence, adaptive halting, heterogeneous widths | 0.28 | 2 | 101.2% | +0.0282 | — | +0.0164 | +1.67% | — | rejected |
 | cand_081 | replace the whole graph with a new architecture | MLP-only blocks, heterogeneous widths | 0.41 | 2 | 111.0% | +0.2030 | — | +0.1912 | +9.04% | — | rejected |
+| cand_082 | self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | MLP-only blocks, heterogeneous widths | 0.34 | 4 | 103.3% | -0.0000 | — | +0.0746 | +3.95% | — | exploratory_parent |
+| cand_083 | run block_12 up to 2 times (shared weights, adaptive halting) | recurrence, adaptive halting, heterogeneous widths | 0.35 | 4 | 102.4% | +0.0163 | — | +0.0910 | +4.64% | — | exploratory_parent |
+| cand_084 | make block_13 reuse the weights of block_12 | branching/skips, learned merges, MLP-only blocks, heterogeneous widths | 0.32 | 4 | 100.0% | — | — | — | — | — | — |
+| cand_085 | self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero); run block_12 up to 2 times (shared weights, adaptive halting) | recurrence, adaptive halting, MLP-only blocks, heterogeneous widths | 0.43 | 4 | 109.0% | +0.0148 | — | +0.0895 | +4.58% | — | exploratory_parent |
 
 ## Architect calls
 
@@ -1475,6 +1479,67 @@ nodes.1.inputs
 - *Do the results support the reasoning?:* no — evidence: 2 of 2 cited numbers verified; refuted: gap_B = +0.2030 (predicted < -0.0100); predicted gap at B -0.0100, measured +0.2030
 - **Outcome:** cand_081: rejected; latest gap +0.2030 at B — healing_incomplete (healing): weight transplant cost +0.6061; 67% recovered and still closing (+0.2030 at the last point) - inconclusive, needs longer healing
 
+### Call 27 — parent cand_077 ($0.133, 177 s)
+
+**Observations:** The parent candidate (cand_077) shows minimal improvement at point B, but it's still above the threshold of 0.0038. The parent's structure includes a parallel branch added to block_12, but it hasn't had a significant impact. Most previous candidates either failed due to invalid specifications or showed no improvement. The most successful candidate, cand_078, involved removing a loop and adding a feedback mechanism, achieving a gap of -0.0063 at point C. This suggests that feedback mechanisms and loop removal might be promising directions to explore further.
+
+**Proposal 1** (modify)
+- self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+- *Reasoning:* The parent candidate (cand_077) has a parallel branch added to block_12, but it hasn't improved performance significantly. Introducing a feedback mechanism on block_12 could help improve knowledge retention and performance by allowing the model to refine its outputs iteratively, which was successful in cand_078. This would add structural novelty while building on the parent's architecture.
+- *Expected benefit:* The feedback mechanism may improve knowledge retention and performance by refining the output iteratively, similar to the successful cand_078. This would add structural novelty by introducing a self-feedback loop.
+- *Risks:* Introducing a feedback mechanism may not improve performance if the model does not effectively utilize it. It could also increase training complexity and require more resources to converge.
+- *Estimated compute:* +1.5% params, +6% inference FLOPs
+- *Predicted gap at B:* -0.0050
+- *Observed:* block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from feedback.
+- *Why it should help:* Adding a feedback mechanism to block_12 will improve knowledge retention and performance by allowing the model to refine its output iteratively.
+- *How the operation implements it:* The feedback mechanism will allow block_12 to refine its output by reading its own output and feeding it back into the input, unrolling for a few passes. This should improve the model's ability to retain and use knowledge effectively.
+- *Prediction:* gap_B < -0.005; validates if: The feedback mechanism improves knowledge retention and performance.; invalidates if: The feedback mechanism does not improve performance and may even degrade it.
+- *Do the results support the reasoning?:* no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = -0.0000 (predicted < -0.0050); predicted gap at B -0.0050, measured -0.0000
+- **Outcome:** cand_082: rejected; latest gap -0.0000 at B — no_effect (architecture): started level (+0.0002) and stayed level (-0.0000): the new structure was not used enough to matter in this many tokens
+
+**Proposal 2** (modify)
+- run block_12 up to 2 times (shared weights, adaptive halting)
+- *Reasoning:* The parent's architecture has a parallel branch, but it hasn't had a significant impact on performance. Introducing a loop around block_12 with adaptive iterations could help the model dynamically adjust its processing based on the input, which could improve performance and add structural novelty.
+- *Expected benefit:* Introducing an adaptive loop around block_12 could help the model dynamically adjust its processing based on the input, improving performance and adding structural novelty.
+- *Risks:* The adaptive loop may not improve performance if the model does not effectively utilize it. It could also increase training complexity and require more resources to converge.
+- *Estimated compute:* +2% params, +8% inference FLOPs
+- *Predicted gap at B:* -0.0050
+- *Observed:* block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from adaptive processing.
+- *Why it should help:* Introducing an adaptive loop around block_12 will improve performance by allowing the model to dynamically adjust its processing based on the input.
+- *How the operation implements it:* The adaptive loop will allow block_12 to process the input multiple times, with the number of iterations determined dynamically based on the input. This should improve the model's ability to adapt to different inputs and improve performance.
+- *Prediction:* gap_B < -0.005; validates if: The adaptive loop improves performance and adds structural novelty.; invalidates if: The adaptive loop does not improve performance and may even degrade it.
+- *Do the results support the reasoning?:* no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = +0.0163 (predicted < -0.0050); predicted gap at B -0.0050, measured +0.0163
+- **Outcome:** cand_083: rejected; latest gap +0.0163 at B — healing_incomplete (healing): weight transplant cost +0.0337; 51% recovered and still closing (+0.0163 at the last point) - inconclusive, needs longer healing
+
+**Proposal 3** (modify)
+- make block_13 reuse the weights of block_12
+- *Reasoning:* The parent's architecture has a parallel branch, but it hasn't had a significant impact on performance. Introducing a shared weight mechanism between block_12 and block_13 could help reduce redundancy and improve performance by sharing parameters between these blocks, which could add structural novelty.
+- *Expected benefit:* Sharing weights between block_12 and block_13 could help reduce redundancy and improve performance by sharing parameters between these blocks, which could add structural novelty.
+- *Risks:* Sharing weights may not improve performance if the blocks are not functionally similar. It could also reduce the model's ability to adapt to different inputs.
+- *Estimated compute:* -1.5% params, -5% inference FLOPs
+- *Predicted gap at B:* -0.0050
+- *Observed:* block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_13 grad = 1.56 [verified] — Block_13 has a moderate gradient norm, suggesting it could benefit from shared weights.
+- *Why it should help:* Sharing weights between block_12 and block_13 will improve performance by reducing redundancy and improving parameter utilization.
+- *How the operation implements it:* Sharing weights between block_12 and block_13 will allow the model to reuse parameters between these blocks, reducing redundancy and improving parameter utilization.
+- *Prediction:* gap_B < -0.005; validates if: The shared weights improve performance and reduce redundancy.; invalidates if: The shared weights do not improve performance and may even degrade it.
+- *Do the results support the reasoning?:* untested — evidence: 1 of 2 cited numbers verified, 1 not found; not tested (rejected before training)
+- **Outcome:** cand_084: rejected_t0 — invalid_spec (pre-check): OpError: operation 0 (share_weights) failed: SpecError: block_13: share_with target block_12 has a different shape
+
+**Proposal 4** (modify)
+- self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+- run block_12 up to 2 times (shared weights, adaptive halting)
+- *Reasoning:* The parent's architecture has a parallel branch, but it hasn't had a significant impact on performance. Introducing a new_graph that incorporates feedback mechanisms and loops could help improve performance and add structural novelty, similar to the successful cand_078.
+- *Expected benefit:* Introducing both a feedback mechanism and an adaptive loop around block_12 could improve performance by allowing the model to dynamically adjust its processing based on the input and refine its outputs iteratively, which could add structural novelty.
+- *Risks:* Introducing both a feedback mechanism and an adaptive loop may not improve performance if the model does not effectively utilize them. It could also increase training complexity and require more resources to converge.
+- *Estimated compute:* +3% params, +10% inference FLOPs
+- *Predicted gap at B:* -0.0050
+- *Observed:* block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from both feedback and adaptive processing.
+- *Why it should help:* Introducing both a feedback mechanism and an adaptive loop around block_12 will improve performance by allowing the model to dynamically adjust its processing based on the input and refine its outputs iteratively.
+- *How the operation implements it:* The feedback mechanism will allow block_12 to refine its output by reading its own output and feeding it back into the input, unrolling for a few passes. The adaptive loop will allow block_12 to process the input multiple times, with the number of iterations determined dynamically based on the input. This should improve the model's ability to adapt to different inputs and refine its outputs iteratively.
+- *Prediction:* gap_B < -0.005; validates if: The feedback mechanism and adaptive loop improve performance and add structural novelty.; invalidates if: The feedback mechanism and adaptive loop do not improve performance and may even degrade it.
+- *Do the results support the reasoning?:* no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = +0.0148 (predicted < -0.0050); predicted gap at B -0.0050, measured +0.0148
+- **Outcome:** cand_085: rejected; latest gap +0.0148 at B — healing_incomplete (healing): weight transplant cost +0.0337; 56% recovered and still closing (+0.0148 at the last point) - inconclusive, needs longer healing
+
 ## Rejected or repaired before training
 
 Only *mathematically invalid* counts against the architecture. Duplicates, formatting errors, misspecified operations, resource limits and engine limitations do not count toward a branch's rejection limit; misspecified proposals are repaired without changing their mechanism, the error goes back to the architect to reformulate, and they are re-tested when the engine gains the capability they need.
@@ -1508,6 +1573,7 @@ Only *mathematically invalid* counts against the architecture. Duplicates, forma
 | cand_067 | root |  | formatting_error | ValidationError: 220 validation errors for ArchitectureSpec nodes.0.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.0.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='embedding', input_type=str]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.hidden   Extra inputs are not permitted [type=extra_forbidden, input_value=1024, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.mlp   Extra inputs are not permitted [type=extra_forbidden, input_value=3072, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.heads   Extra inputs are not permitted [type=extra_forbidden, input_value=16, input_type=int]     For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden nodes.1.inputs   Extra inputs are not permitted [type=extra_forbidden, input_value='block_0', input_type=str]     F... [41243 more characters] |  |  | re-checked with engine v4: not novel: duplicates root |
 | cand_068 | root |  | duplicate | not novel: duplicates root |  |  |  |
 | cand_075 | cand_058 |  | incorrectly_specified | SpecError: node block_0 has no input |  |  |  |
+| cand_084 | cand_077 | make block_13 reuse the weights of block_12 | incorrectly_specified | OpError: operation 0 (share_weights) failed: SpecError: block_13: share_with target block_12 has a different shape |  |  |  |
 
 ## Candidate details
 
@@ -3894,4 +3960,128 @@ Seed gaps at C: -0.0063, -0.0060, -0.0060 — validated
 |---|---|---|---|---|---|
 | A: right after the change | 2.9918 | 2.3856 | +0.6061 | — | — |
 | B: after short healing | 2.5901 | 2.3872 | +0.2030 | +0.2031 | +0.1912 |
+| C: after extended training | not reached | | | | |
+
+#### cand_082
+
+![architecture of cand_082](charts/arch_cand_082.svg)
+
+**Changes the architect made:**
+
+- self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+
+**Exact structural difference from the parent:**
+
+- added block block_12_feedback: mlp, hidden 1280, MLP 1536
+- self-feedback on block_12 via block_12_feedback, 2 passes
+
+| | |
+|---|---|
+| Parent | cand_077 |
+| Status | rejected — gap at B -0.0000 (threshold 0.0038) |
+| Weight migration | exact |
+| Parameters | 605,689,091 (+1.6% vs original) |
+| Inference FLOPs/token | 1.360 G (+3.3% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 29,635 tokens/s |
+| Cost | $0.152 |
+| Observed | block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from feedback. |
+| Why it should help | Adding a feedback mechanism to block_12 will improve knowledge retention and performance by allowing the model to refine its output iteratively. |
+| How the operation implements it | The feedback mechanism will allow block_12 to refine its output by reading its own output and feeding it back into the input, unrolling for a few passes. This should improve the model's ability to retain and use knowledge effectively. |
+| Prediction | gap_B < -0.005; validates if: The feedback mechanism improves knowledge retention and performance.; invalidates if: The feedback mechanism does not improve performance and may even degrade it. |
+| Do the results support the reasoning? | no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = -0.0000 (predicted < -0.0050); predicted gap at B -0.0050, measured -0.0000 |
+| Why | no_effect (architecture): started level (+0.0002) and stayed level (-0.0000): the new structure was not used enough to matter in this many tokens |
+| Measured on GPU | 148,906 inference tokens/s, 4.4 GB peak |
+| Novelty | 0.336 vs original (mechanisms 0.2342, topology 0.4384; active mechanisms only) |
+| Lineage depth | 4 generations, 11 accumulated changes |
+| Cumulative | vs original +0.0746; vs unchanged model on the lineage's compute +0.0941 (+3.95%); inference FLOPs +3.9% vs original |
+| Mechanism activity | feedback:block_12=0.01, merge:block_12:block_10=0.01, merge:block_12:block_10a=0.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.4786 | 2.4784 | +0.0002 | — | — |
+| B: after short healing | 2.4735 | 2.4736 | -0.0000 | -0.0001 | +0.0746 |
+| C: after extended training | not reached | | | | |
+
+#### cand_083
+
+![architecture of cand_083](charts/arch_cand_083.svg)
+
+**Changes the architect made:**
+
+- run block_12 up to 2 times (shared weights, adaptive halting)
+
+**Exact structural difference from the parent:**
+
+- new loop over block_12 x2 (shared weights)
+
+| | |
+|---|---|
+| Parent | cand_077 |
+| Status | rejected — gap at B +0.0163 (threshold 0.0038) |
+| Weight migration | approximate |
+| Parameters | 599,790,852 (+0.6% vs original) |
+| Inference FLOPs/token | 1.349 G (+2.4% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 26,528 tokens/s |
+| Cost | $0.127 |
+| Observed | block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from adaptive processing. |
+| Why it should help | Introducing an adaptive loop around block_12 will improve performance by allowing the model to dynamically adjust its processing based on the input. |
+| How the operation implements it | The adaptive loop will allow block_12 to process the input multiple times, with the number of iterations determined dynamically based on the input. This should improve the model's ability to adapt to different inputs and improve performance. |
+| Prediction | gap_B < -0.005; validates if: The adaptive loop improves performance and adds structural novelty.; invalidates if: The adaptive loop does not improve performance and may even degrade it. |
+| Do the results support the reasoning? | no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = +0.0163 (predicted < -0.0050); predicted gap at B -0.0050, measured +0.0163 |
+| Why | healing_incomplete (healing): weight transplant cost +0.0337; 51% recovered and still closing (+0.0163 at the last point) - inconclusive, needs longer healing |
+| Measured on GPU | 132,124 inference tokens/s, 4.5 GB peak |
+| Novelty | 0.351 vs original (mechanisms 0.2789, topology 0.4225; active mechanisms only) |
+| Lineage depth | 4 generations, 11 accumulated changes |
+| Cumulative | vs original +0.0910; vs unchanged model on the lineage's compute +0.1104 (+4.64%); inference FLOPs +3.0% vs original |
+| Mechanism activity | merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01, loop:block_12=1.00 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.5121 | 2.4784 | +0.0337 | — | — |
+| B: after short healing | 2.4899 | 2.4736 | +0.0163 | +0.0163 | +0.0910 |
+| C: after extended training | not reached | | | | |
+
+#### cand_085
+
+![architecture of cand_085](charts/arch_cand_085.svg)
+
+**Changes the architect made:**
+
+- self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero)
+- run block_12 up to 2 times (shared weights, adaptive halting)
+
+**Exact structural difference from the parent:**
+
+- added block block_12_feedback: mlp, hidden 1280, MLP 1536
+- new loop over block_12 x2 (shared weights)
+- self-feedback on block_12 via block_12_feedback, 2 passes
+
+| | |
+|---|---|
+| Parent | cand_077 |
+| Status | rejected — gap at B +0.0148 (threshold 0.0038) |
+| Weight migration | approximate |
+| Parameters | 605,690,372 (+1.6% vs original) |
+| Inference FLOPs/token | 1.436 G (+9.0% vs parent) |
+| Training tokens | 1,015,808 |
+| Throughput | 25,106 tokens/s |
+| Cost | $0.148 |
+| Observed | block_12 gap_B = 8.499622344970703e-05 [not found] — Parent's gap_B is slightly above the threshold.; block_12 grad = 1.51 [verified] — Block_12 has a moderate gradient norm, suggesting it could benefit from both feedback and adaptive processing. |
+| Why it should help | Introducing both a feedback mechanism and an adaptive loop around block_12 will improve performance by allowing the model to dynamically adjust its processing based on the input and refine its outputs iteratively. |
+| How the operation implements it | The feedback mechanism will allow block_12 to refine its output by reading its own output and feeding it back into the input, unrolling for a few passes. The adaptive loop will allow block_12 to process the input multiple times, with the number of iterations determined dynamically based on the input. This should improve the model's ability to adapt to different inputs and refine its outputs iteratively. |
+| Prediction | gap_B < -0.005; validates if: The feedback mechanism and adaptive loop improve performance and add structural novelty.; invalidates if: The feedback mechanism and adaptive loop do not improve performance and may even degrade it. |
+| Do the results support the reasoning? | no — evidence: 1 of 2 cited numbers verified, 1 not found; refuted: gap_B = +0.0148 (predicted < -0.0050); predicted gap at B -0.0050, measured +0.0148 |
+| Why | healing_incomplete (healing): weight transplant cost +0.0337; 56% recovered and still closing (+0.0148 at the last point) - inconclusive, needs longer healing |
+| Measured on GPU | 122,208 inference tokens/s, 4.5 GB peak |
+| Novelty | 0.429 vs original (mechanisms 0.4194, topology 0.4384; active mechanisms only) |
+| Lineage depth | 4 generations, 12 accumulated changes |
+| Cumulative | vs original +0.0895; vs unchanged model on the lineage's compute +0.1091 (+4.58%); inference FLOPs +9.6% vs original |
+| Mechanism activity | merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01, loop:block_12=1.00, feedback:block_12=0.04 |
+
+| Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
+|---|---|---|---|---|---|
+| A: right after the change | 2.5121 | 2.4784 | +0.0337 | — | — |
+| B: after short healing | 2.4884 | 2.4736 | +0.0148 | +0.0148 | +0.0895 |
 | C: after extended training | not reached | | | | |
