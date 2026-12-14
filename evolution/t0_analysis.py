@@ -21,10 +21,11 @@ from typing import Optional
 from model.architecture_spec import ArchitectureSpec
 
 # bump whenever the graph engine gains a capability: rejected proposals are re-checked
-ENGINE_VERSION = 3
+ENGINE_VERSION = 4
 ENGINE_CHANGES = {
     2: "chained weight sharing resolves to one owner; self-feedback blocks (y = f(x + g(y)))",
     3: "looped blocks may take side inputs computed before the loop (e.g. a parallel branch into a loop)",
+    4: "new graphs may use the block-table spelling (hidden, mlp, heads, inputs, src/dst connections)",
 }
 
 NOT_ARCHITECTURAL = {"duplicate", "incorrectly_specified", "unsupported", "resource_limit", "formatting_error"}

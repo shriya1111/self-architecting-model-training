@@ -75,6 +75,10 @@ def needs_importance(proposal: Proposal) -> bool:
     return proposal.kind == "modify" and any(op.get("op") in PRUNING_OPS for op in proposal.ops)
 
 
+NODE_ALIASES = {"hidden": "hidden_dim", "mlp": "intermediate_dim", "mlp_dim": "intermediate_dim",
+                "intermediate": "intermediate_dim", "heads": "num_heads", "kv_heads": "num_kv_heads"}
+
+
 def expand_compact_spec(new_spec: dict, parent_spec: ArchitectureSpec) -> ArchitectureSpec:
     """Accept a compact graph from the architect and fill the rest from the parent.
 
@@ -87,8 +91,17 @@ def expand_compact_spec(new_spec: dict, parent_spec: ArchitectureSpec) -> Archit
     base = parent_spec.to_dict()
     by_id = {n["id"]: n for n in base["nodes"]}
     nodes = []
+    node_inputs: dict[str, list] = {}
     for n in d.get("nodes") or []:
         n = dict(n)
+        # the block-table spelling the architect is shown (hidden=, mlp=, heads=, inputs=)
+        for alias, key in NODE_ALIASES.items():
+            if alias in n:
+                v = n.pop(alias)
+                n.setdefault(key, v)
+        ins = n.pop("inputs", None)
+        if ins is not None:
+            node_inputs[n["id"]] = [ins] if isinstance(ins, str) else list(ins)
         tmpl = by_id.get(n.get("like")) or by_id.get(n.get("id")) or base["nodes"][0]
         n.pop("like", None)
         full = {k: v for k, v in tmpl.items() if k not in ("id", "share_with")}
@@ -99,6 +112,38 @@ def expand_compact_spec(new_spec: dict, parent_spec: ArchitectureSpec) -> Archit
     d["nodes"] = nodes
     d.setdefault("name", base.get("name", "unnamed") + "-new")
     d.setdefault("embedding", base["embedding"])
+    # connections may be given as {"src","dst"} pairs or as per-node "inputs"; several sources into
+    # one node become a weighted merge that starts with only the first source (no double stream)
+    pairs: dict[str, list] = {}
+    for c in d.get("connections") or []:
+        c = dict(c)
+        src = c.get("from", c.get("src", c.get("from_")))
+        dst = c.get("to", c.get("dst"))
+        if dst is None or src is None:
+            continue
+        for x in ([src] if isinstance(src, str) else list(src)):
+            pairs.setdefault(dst, [])
+            if x not in pairs[dst]:
+                pairs[dst].append(x)
+    for dst, srcs in node_inputs.items():
+        for x in srcs:
+            pairs.setdefault(dst, [])
+            if x not in pairs[dst]:
+                pairs[dst].append(x)
+    if pairs:
+        given = {c.get("to", c.get("dst")): c for c in (d.get("connections") or []) if isinstance(c, dict)}
+        conns = []
+        for dst, srcs in pairs.items():
+            g = given.get(dst) or {}
+            merge = g.get("merge", "weighted" if len(srcs) > 1 else "add")
+            c = {"from": srcs, "to": dst, "merge": merge}
+            if merge == "weighted" and not g.get("init_weights"):
+                c["init_weights"] = [1.0] + [0.0] * (len(srcs) - 1)
+            for k in ("projection", "init_weights"):
+                if k in g:
+                    c[k] = g[k]
+            conns.append(c)
+        d["connections"] = conns
     if not d.get("connections"):
         prev, conns = "embedding", []
         for n in nodes:

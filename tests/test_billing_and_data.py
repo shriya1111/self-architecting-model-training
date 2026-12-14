@@ -730,3 +730,20 @@ def test_every_module_compiles():
 def test_long_error_texts_are_clipped_in_the_prompt():
     from architect.external_controller import clip
     assert len(clip("x" * 40000)) < 400
+
+
+def test_new_spec_in_block_table_spelling():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_spec
+    from architect.proposal_validator import expand_compact_spec
+    p = tiny_spec()
+    s = expand_compact_spec({"nodes": [
+        {"id": "block_0", "type": "transformer", "hidden": 64, "mlp": 128, "heads": 4, "num_kv_heads": 2,
+         "inputs": "embedding"},
+        {"id": "m", "type": "mlp", "hidden": 64, "mlp": 96, "inputs": "block_0"},
+        {"id": "block_3", "type": "transformer", "hidden": 64, "mlp": 128, "heads": 4, "num_kv_heads": 2}],
+        "connections": [{"src": "m", "dst": "block_3"}, {"src": "block_0", "dst": "block_3"}]}, p)
+    assert s.node("m").intermediate_dim == 96 and s.node("block_0").num_heads == 4
+    c = s.inputs_of("block_3")
+    assert c.from_ == ["m", "block_0"] and c.merge == "weighted" and c.init_weights == [1.0, 0.0]
