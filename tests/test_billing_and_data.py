@@ -747,3 +747,14 @@ def test_new_spec_in_block_table_spelling():
     assert s.node("m").intermediate_dim == 96 and s.node("block_0").num_heads == 4
     c = s.inputs_of("block_3")
     assert c.from_ == ["m", "block_0"] and c.merge == "weighted" and c.init_weights == [1.0, 0.0]
+
+
+def test_new_spec_nodes_without_inputs_follow_the_chain():
+    import sys
+    sys.path.insert(0, "tests")
+    from conftest import tiny_spec
+    from architect.proposal_validator import expand_compact_spec
+    s = expand_compact_spec({"nodes": [{"id": "block_0"}, {"id": "block_1"}, {"id": "block_2"}],
+                             "connections": [{"src": "block_0", "dst": "block_2"}]}, tiny_spec())
+    assert s.inputs_of("block_0").from_ == ["embedding"] and s.inputs_of("block_1").from_ == ["block_0"]
+    assert s.inputs_of("block_2").from_ == ["block_0"]

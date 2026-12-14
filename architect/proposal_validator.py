@@ -131,6 +131,14 @@ def expand_compact_spec(new_spec: dict, parent_spec: ArchitectureSpec) -> Archit
             if x not in pairs[dst]:
                 pairs[dst].append(x)
     if pairs:
+        # nodes given no input follow the previous node in the list (the implied chain)
+        prev = "embedding"
+        for n in nodes:
+            if n["id"] not in pairs:
+                pairs[n["id"]] = [prev]
+            prev = n["id"]
+        pairs = {n["id"]: pairs[n["id"]] for n in nodes if n["id"] in pairs} | \
+                {k: v for k, v in pairs.items() if k not in {n["id"] for n in nodes}}
         given = {c.get("to", c.get("dst")): c for c in (d.get("connections") or []) if isinstance(c, dict)}
         conns = []
         for dst, srcs in pairs.items():
