@@ -535,13 +535,53 @@ All of these are within noise of the unchanged model.
 
 The empty cycles used about $1.30 of the architect ledger; the actual L40S charge was much lower. Nothing was spent outside the approved pots.
 
+## 28. Extra exploration from the reserve
+
+**Approved transfer:** $6 from the reserve, recorded in the ledger as audited transfers:
+- $5 to exploration
+- $1 to the architect
+
+The reserve keeps $4.
+
+**Result:** 21 more candidates (cand_065 to cand_085).
+- 17 trained:
+  - 9 no effect
+  - 6 healing incomplete
+  - 1 architecture worse
+  - 1 promoted
+- 4 rejected before training: 2 incorrectly specified, 1 formatting error, 1 duplicate
+
+The round ended when the architect's allowance ran out; exploration had $0.68 left.
+
+**Validated against its parent — cand_078** (branch x2, from cand_071): remove cand_071's loop at block 14 and add **self-feedback** on block 14 (the mechanism built for cand_023).
+- beats its parent's control at C on 3 seeds: −0.0063, −0.0060, −0.0060
+- its hypothesis was confirmed: predicted gap at B below −0.005, measured −0.0063; all cited numbers verified
+- against the unchanged Qwen3 on the same tokens and compute it is +0.03%, on par, with 3.4% more inference FLOPs
+- like cand_061, the win is mostly undoing a harmful change in the parent
+
+**Fixes in this round:**
+- full-graph proposals accept the block-table spelling (`hidden`, `mlp`, `heads`, `inputs`, `src`/`dst`); engine version 4
+- blocks given no input follow the previous block
+- an audited `--stage transfer` command for moving money between pots
+
+**Overall after both rounds:**
+- no architecture is better than the original under the cumulative matched-compute comparison
+- the best results are all within ±0.0001 of the unchanged model
+- neither research target was reached
+
+**Spending (ledger):**
+- exploration $39.32 of $40
+- architect $4.60 of $5
+- reserve $4
+- confirmation $15 and the protected pots untouched
+
 ## 28. Next (waiting for your decision)
 
 Exploration is done. The next stages are confirmation, freezing, consolidation, the matched baseline and final evaluation; they use the confirmation ($15) and protected pots and have not been started.
 
 **Choice for the freeze:**
-- **cand_061** is validated against its parent but only on par with the original model.
+- **cand_061** and **cand_078** are validated against their parents but only on par with the original model.
 - Under the plan's rule, that means either:
   - keep the original architecture and report a negative result for this budget, or
-  - carry cand_061 forward and say that it is on par, not better
-- More exploration would need budget moved from the reserve, which is your decision.
+  - carry cand_061 or cand_078 forward and say that it is on par, not better
+- More exploration would need more money from the reserve ($4 left) or the confirmation pot ($15), which is your decision.
