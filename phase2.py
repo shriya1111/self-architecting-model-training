@@ -14,18 +14,21 @@ CAP = 10.0
 CONFIG = "configs/qwen3_150usd.yaml"
 
 
-def horizons(batch, ratio):
+MILESTONES = (6_200_000, 15_500_000, 31_000_000)
+
+
+def horizons(batch, ratio, milestones=MILESTONES):
     # Round to full optimizer steps. Each milestone gets its own measured root point.
-    return [round(t / (batch * ratio)) * batch for t in (6_200_000, 15_500_000, 31_000_000)]
+    return [round(t / (batch * ratio)) * batch for t in milestones]
 
 
-def plan(s, batch):
+def plan(s, batch, milestones=MILESTONES):
     root = s.archive.get("root")
     base = ArchitectureSpec.from_dict(root.spec)
     fpt = estimate(base, s.cfg.flops_seq_len).flops_per_token_train
     if not root.checkpoint or fpt != s.state["root_flops_train"]:
         raise RuntimeError("Root or calibration mismatch")
-    yield "root", None, horizons(batch, 1), 1, base.fingerprint()
+    yield "root", None, horizons(batch, 1, milestones), 1, base.fingerprint()
     for cid, node in [("cand_071", "block_14"), ("cand_056", "block_12")]:
         c = s.archive.get(cid)
         if not c.proposal or c.proposal.get("parent") != "root":
@@ -43,7 +46,7 @@ def plan(s, batch):
         for name, proposal, spec in [(cid, c.proposal, old), ("gate-" + node, prop, gated)]:
             validate(spec)
             ratio = estimate(spec, s.cfg.flops_seq_len).flops_per_token_train / fpt
-            yield name, proposal, horizons(batch, ratio), ratio, spec.fingerprint()
+            yield name, proposal, horizons(batch, ratio, milestones), ratio, spec.fingerprint()
 
 
 def checked(out, steps, fp, dataset):
@@ -74,6 +77,8 @@ def compare(out, ref, steps, controls):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--arms", default="", help="comma-separated subset, e.g. root,gate-block_14 (root always runs)")
+    parser.add_argument("--milestones", default="", help="comma-separated token milestones, e.g. 6200000,15500000")
     args = parser.parse_args()
     cfg = load_config(CONFIG)
     wd = Path(cfg["workdir"])
@@ -94,7 +99,11 @@ def main():
         if any(j["status"] == "running" and j.get("tag") != TAG
                for j in s.state.get("jobs", {}).values()):
             raise RuntimeError("Resolve unrelated running jobs before starting")
-        arms = list(plan(s, batch))
+        ms = tuple(int(x) for x in args.milestones.split(",")) if args.milestones else MILESTONES
+        arms = list(plan(s, batch, ms))
+        if args.arms:
+            keep = {"root", *args.arms.split(",")}
+            arms = [a for a in arms if a[0] in keep]
         print("Ledger phase:", s.ledger.phase(), "confirmation available USD:",
               round(s.ledger.available("confirmation"), 4), "experiment reservation limit USD:", CAP)
         print("Already charged to this experiment USD:", round(s.ledger.job_cost(TAG + "/"), 4))
@@ -117,7 +126,8 @@ def main():
                        kind="heal", parent_ckpt=s.archive.get("root").checkpoint,
                        proposal=proposal, seed=s.cfg.seed, offset=0, tokens=steps[-1],
                        eval_before=True, eval_at=steps, out_ckpt=dest, keep_optimizer=False,
-                       bench=True, flops_seq_len=s.cfg.flops_seq_len)
+                       bench=True, flops_seq_len=s.cfg.flops_seq_len,
+                       telemetry=True)   # mechanism activity: passes per token, gate size, block use
             out = s.run("confirmation", job, s.est_cost(steps[-1], 5 if gated else 4, ratio))
             checked(out, steps, fp, dataset)
             if name == "root":

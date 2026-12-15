@@ -39,7 +39,8 @@ runner:
   amp: bf16
   storage_dtype: bf16
   train: {batch_size: 16, seq_len: 1024, lr: 5.0e-5, warmup_tokens: 200000, grad_checkpointing: true,
-          new_param_lr_mult: 10.0}   # new structure learns at 10x the (low) healing lr
+          new_param_lr_mult: 10.0,   # new structure learns at 10x the (low) healing lr
+          gate_lr_mult: 100.0}       # per-channel delta gates: lr 1e-3, so a gate can open within one run
   eval: {select_tokens: 262144, retention_tokens: 131072, test_tokens: 1048576, eval_batch: 16, seq_len: 1024}
   domains: [general, math, code, science]
   bench_dir: /vol/data/bench

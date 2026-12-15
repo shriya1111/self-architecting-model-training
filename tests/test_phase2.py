@@ -126,3 +126,27 @@ def test_five_arm_plan(tmp_path):
     for name, prop, steps, ratio, fp in arms[1:]:
         assert apply_op(base, sd, prop["ops"][0]).spec.fingerprint() == fp
         assert all(abs(n * ratio / b - 1) <= 0.002 for n, b in zip(steps, arms[0][2]))
+
+
+def test_gate_learning_rate_is_separate():
+    from training.trainer import TrainConfig, train_tokens
+    from model.graph_model import GraphModel
+
+    class Stream:
+        def batch(self, off, b, t, device):
+            g = torch.Generator().manual_seed(off)
+            x = torch.randint(0, 128, (b, t + 1), generator=g)
+            return x[:, :-1], x[:, 1:]
+
+    spec = tiny()
+    base = GraphModel(spec)
+    r = apply_op(spec, base.state_dict(), dict(op="add_loop", blocks=["block_1"], iterations=2, delta_gate=True))
+    runs = {}
+    for mult in (None, 100.0):
+        m = GraphModel(r.spec)
+        m.load_state_dict(r.state_dict)
+        cfg = TrainConfig(batch_size=2, seq_len=8, lr=1e-5, warmup_tokens=0, new_param_lr_mult=10.0,
+                          fast_params=("delta_gates.loop_block_1",), gate_lr_mult=mult)
+        train_tokens(m, Stream(), 160, 0, cfg)
+        runs[mult] = m.delta_gates["loop_block_1"].detach().abs().max().item()
+    assert runs[100.0] > 5 * runs[None]

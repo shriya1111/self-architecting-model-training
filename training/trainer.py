@@ -39,6 +39,9 @@ class TrainConfig:
     # parameters a structural change created (new blocks, merge and halting weights) start at
     # zero or at random and need far more movement than pretrained weights: they get lr x this
     new_param_lr_mult: float = 1.0
+    # per-channel gates (delta_gates.*) are single scalars starting at zero: Adam moves a parameter by
+    # about the learning rate per step, so at the healing lr they could barely open within a run
+    gate_lr_mult: Optional[float] = None
     fast_params: tuple = ()
 
 
@@ -94,10 +97,15 @@ def train_tokens(model: GraphModel, data: TokenStream, n_tokens: int, offset: in
     model.to(device).train()
     model.grad_checkpointing = cfg.grad_checkpointing
     fast = set(cfg.fast_params) if cfg.new_param_lr_mult != 1.0 else set()
+    def kind(n):
+        if cfg.gate_lr_mult is not None and n.startswith("delta_gates."):
+            return "gate"
+        return "fast" if n in fast else "slow"
+    mults = {"slow": 1.0, "fast": cfg.new_param_lr_mult, "gate": cfg.gate_lr_mult}
     groups = []
-    for is_fast in (False, True):
-        mult = cfg.new_param_lr_mult if is_fast else 1.0
-        named = [(n, p) for n, p in model.named_parameters() if (n in fast) == is_fast]
+    for k in ("slow", "fast", "gate"):
+        mult = mults[k]
+        named = [(n, p) for n, p in model.named_parameters() if kind(n) == k]
         decay = [p for n, p in named if p.dim() >= 2]
         no_decay = [p for n, p in named if p.dim() < 2]
         if decay:
