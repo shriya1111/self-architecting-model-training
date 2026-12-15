@@ -12,6 +12,10 @@ A pretrained **Qwen3-0.6B-Base** whose architecture changes through experiments.
 
 The best architecture is frozen, consolidated, and compared against a fixed-architecture Qwen trained with the same FLOPs. Everything is paid from one **$150 ledger** whose protected pots can't be spent on exploration.
 
+## Phase 2
+
+See [gated recurrence and matched-compute recovery](docs/phase2.md) for the CPU checks, preview, and paid run.
+
 ## Status
 
 | Part | State |

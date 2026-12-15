@@ -1,4 +1,4 @@
-"""Replay two direct-root proposals and isolate the gate effect at matched compute."""
+"""Replay two direct-root proposals and evaluate gated alternatives at matched compute."""
 import argparse
 import hashlib
 import json
@@ -28,6 +28,8 @@ def plan(s, batch):
     yield "root", None, horizons(batch, 1), 1, base.fingerprint()
     for cid, node in [("cand_071", "block_14"), ("cand_056", "block_12")]:
         c = s.archive.get(cid)
+        if not c.proposal or c.proposal.get("parent") != "root":
+            raise ValueError(f"Missing or mismatched proposal for {cid}")
         old = ArchitectureSpec.from_dict(c.spec)
         if c.parent_ids != ["root"] or len(old.recurrence) != 1:
             raise ValueError(cid)
@@ -85,6 +87,7 @@ def main():
     try:
         dataset = s.state.get("data_fingerprint")
         if (not dataset or not s.archive.verify() or s.gpu != "H100"
+                or not s.state.get("threshold") or s.state.get("winner")
                 or s.state.get("train_override", {}).get("lr") != 1e-5
                 or s.ledger.phase() not in ("exploration", "confirmation")):
             raise RuntimeError("Expected calibrated, unfrozen production state")
@@ -92,8 +95,12 @@ def main():
                for j in s.state.get("jobs", {}).values()):
             raise RuntimeError("Resolve unrelated running jobs before starting")
         arms = list(plan(s, batch))
+        print("Ledger phase:", s.ledger.phase(), "confirmation available USD:",
+              round(s.ledger.available("confirmation"), 4), "experiment reservation limit USD:", CAP)
+        print("Already charged to this experiment USD:", round(s.ledger.job_cost(TAG + "/"), 4))
         for name, _, steps, ratio, _ in arms:
-            print(name, steps, "reservation USD", round(s.est_cost(steps[-1], 4, ratio), 3))
+            count = 5 if name.startswith("gate-") else 4
+            print(name, steps, "reservation USD", round(s.est_cost(steps[-1], count, ratio), 3))
         if not args.execute:
             return
         s.cfg.tag_caps[TAG] = CAP
@@ -105,11 +112,13 @@ def main():
             digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
             jid = f"{TAG}/{name}-{digest}"
             dest = str(s.ckpt_dir / jid)
-            job = dict(job_id=jid, kind="heal", parent_ckpt=s.archive.get("root").checkpoint,
+            gated = name.startswith("gate-")
+            job = dict(job_id=jid, expected_data=dataset, expected_graph=fp, ablate_gate=gated,
+                       kind="heal", parent_ckpt=s.archive.get("root").checkpoint,
                        proposal=proposal, seed=s.cfg.seed, offset=0, tokens=steps[-1],
                        eval_before=True, eval_at=steps, out_ckpt=dest, keep_optimizer=False,
                        bench=True, flops_seq_len=s.cfg.flops_seq_len)
-            out = s.run("confirmation", job, s.est_cost(steps[-1], 4, ratio))
+            out = s.run("confirmation", job, s.est_cost(steps[-1], 5 if gated else 4, ratio))
             checked(out, steps, fp, dataset)
             if name == "root":
                 ref = out
@@ -119,6 +128,14 @@ def main():
                                  pretrain_bench=out.get("bench"),
                                  inference_ratio=out["inference_flops_per_token"] /
                                                  ref["inference_flops_per_token"])
+            if gated:
+                off = out["gate_off"]["val_loss"]
+                if not math.isfinite(off):
+                    raise RuntimeError("Nonfinite gate ablation loss")
+                summary[name]["gate_off_minus_on"] = off - rows[-1]["loss"]
+            summary[name]["replication_lead"] = bool(
+                name != "root" and rows[-1]["gap"] < -s.state["threshold"]
+                and rows[-1]["retention_gap"] <= s.cfg.retention_tolerance)
             print(name, summary[name], flush=True)
             tmp = wd / "phase2.json.tmp"
             tmp.write_text(json.dumps(summary, indent=2))

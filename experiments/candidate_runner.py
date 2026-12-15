@@ -191,6 +191,9 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
     streams = env.streams()
     out: dict = {"kind": kind, "job_id": job.get("job_id"), "data_fingerprint": data_fingerprint(env.data_dir)}
 
+    if "expected_data" in job and out["data_fingerprint"] != job["expected_data"]:
+        raise RuntimeError("Training data does not match the locked fingerprint")
+
     if kind == "evaluate":
         spec, sd, _ = load_checkpoint(job["ckpt"], with_opt=False)
         model = _build(spec, sd, env.device)
@@ -240,6 +243,8 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             fast = sorted(k for k in sd if (k not in parent_keys and k not in res.renamed)
                           or k.startswith(("merges.", "halting.")))
             out["fast_params"] = len(fast)
+        if "expected_graph" in job and spec.fingerprint() != job["expected_graph"]:
+            raise RuntimeError("Migrated graph differs from the experiment plan")
         model = _build(spec, sd, env.device)
         est = estimate(spec, job.get("flops_seq_len") or env.train.get("seq_len", 1024))
         out["params"], out["inference_flops_per_token"] = est.params, est.flops_per_token_fwd
@@ -301,6 +306,19 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             out["capabilities"] = run_suite(model, env.bench_dir, tok, env.device,
                                             job.get("bench_limits") or env.bench_limits,
                                             only_limited=bool(job.get("bench_limits")))
+        if job.get("ablate_gate") and not out.get("nonfinite") and not out.get("stopped_early"):
+            # Measure the trained checkpoint with just the second update silenced.
+            # Restore before saving so the actual trained function survives the diagnostic.
+            if len(model.delta_gates) != 1:
+                raise ValueError("Expected exactly one delta gate for ablation")
+            gate = next(iter(model.delta_gates.values()))
+            with torch.no_grad():
+                saved_gate = gate.clone()
+                try:
+                    gate.zero_()
+                    out["gate_off"] = _point(model, env, streams)
+                finally:
+                    gate.copy_(saved_gate)
         if model.delta_gates:
             out["gate_rms"] = {k: float(v.detach().float().square().mean().sqrt())
                                for k, v in model.delta_gates.items()}
