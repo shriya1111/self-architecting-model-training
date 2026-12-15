@@ -28,6 +28,12 @@ def test_delta_gate():
     gate = child.delta_gates["loop_block_1"]
     assert gate.grad.abs().sum() > 0
     plain = apply_op(spec, base.state_dict(), dict(op, delta_gate=False))
+    from evolution.lineage import structural_distance
+    from evolution.novelty import score
+    adaptive = apply_op(spec, base.state_dict(), dict(op, delta_gate=False, adaptive=True))
+    for other in (plain, adaptive):
+        assert structural_distance(result.spec, other.spec) > 0.01
+        assert score(result.spec, spec, [other.spec])["novelty_vs_archive"] > 0
     assert "delta_gate" not in plain.spec.to_dict()["recurrence"][0]
     assert estimate(result.spec).params == estimate(plain.spec).params + 64
     assert estimate(result.spec).params == child.num_params()
@@ -94,3 +100,29 @@ def test_train_ablate_restore(tmp_path):
     rms = sd["delta_gates.loop_block_1"].square().mean().sqrt().item()
     assert rms > 0
     assert out["gate_rms"]["loop_block_1"] == pytest.approx(rms)
+
+
+def test_five_arm_plan(tmp_path):
+    from types import SimpleNamespace
+    from evolution.archive import Archive, Candidate
+    from phase2 import plan
+
+    base = sequential_spec(name="control", vocab_size=128, hidden_dim=64, intermediate_dim=128,
+                           num_layers=15, num_heads=4, num_kv_heads=2, head_dim=16)
+    archive = Archive(tmp_path / "archive.jsonl")
+    archive.put(Candidate(id="root", status="root", spec=base.to_dict(), checkpoint="root",
+                          fingerprint=base.fingerprint()), "root")
+    sd = GraphModel(base).state_dict()
+    for cid, block in [("cand_071", "block_14"), ("cand_056", "block_12")]:
+        op = dict(op="add_loop", blocks=[block], iterations=2, adaptive=True)
+        spec = apply_op(base, sd, op).spec
+        archive.put(Candidate(id=cid, parent_ids=["root"], status="rejected", spec=spec.to_dict(),
+                              proposal=dict(kind="modify", parent="root", ops=[op]),
+                              fingerprint=spec.fingerprint()), "test")
+    s = SimpleNamespace(archive=archive, cfg=SimpleNamespace(flops_seq_len=1024),
+                        state={"root_flops_train": estimate(base, 1024).flops_per_token_train})
+    arms = list(plan(s, 16384))
+    assert len(arms) == len({a[-1] for a in arms}) == 5
+    for name, prop, steps, ratio, fp in arms[1:]:
+        assert apply_op(base, sd, prop["ops"][0]).spec.fingerprint() == fp
+        assert all(abs(n * ratio / b - 1) <= 0.002 for n, b in zip(steps, arms[0][2]))

@@ -74,7 +74,8 @@ def structure_tokens(spec: ArchitectureSpec) -> set[str]:
     for c in spec.connections:
         toks.add(f"conn:{','.join(c.from_)}->{c.to}:{c.merge}:{int(c.projection)}")
     for r in spec.recurrence:
-        toks.add(f"loop:{','.join(r.blocks)}:{r.iterations}:{int(r.share_weights)}:{int(r.reinject_input)}")
+        mode = "delta" if r.delta_gate else "adaptive" if r.adaptive else "fixed"
+        toks.add(f"loop:{','.join(r.blocks)}:{r.iterations}:{int(r.share_weights)}:{int(r.reinject_input)}:{mode}")
     toks.add(f"out:{spec.output.source}:{int(spec.output.tie_embeddings)}")
     return toks
 

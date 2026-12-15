@@ -77,6 +77,10 @@ def collect(model: GraphModel, data: TokenStream, n_batches: int = 2, batch_size
         last = report["blocks"].get(loop.blocks[-1], {})
         entry = {"blocks": loop.blocks, "iterations": loop.iterations,
                  "mean_relative_change_per_iteration": last.get("iteration_change")}
+        if loop.delta_gate:
+            entry["delta_gate"] = True
+            gate = model.delta_gates[loop_key(loop)].detach().float()
+            entry["gate_rms"] = float(gate.square().mean().sqrt())
         if loop.adaptive:
             entry["adaptive"] = True
             entry["mean_passes_per_token"] = model.last_ponder.get(loop_key(loop))

@@ -85,6 +85,8 @@ def features(spec: ArchitectureSpec, root_blocks: int, activity: Optional[dict] 
     return {
         "loops": len(loops),
         "adaptive_loops": sum(1 for r in loops if r.adaptive),
+        # Report separately. The topology label distinguishes modes without rescaling old scores.
+        "gated_loops": sum(1 for r in loops if r.delta_gate),
         "extra_loop_passes": sum((r.iterations - 1) * len(r.blocks) for r in loops),
         "shared_blocks": sum(1 for n in live_nodes if n.share_with),
         "multi_input_nodes": len(multi),
@@ -114,7 +116,7 @@ def wl_labels(spec: ArchitectureSpec, activity: Optional[dict] = None, rounds: i
         if r.blocks[0] in dead_loop:
             continue
         for b in r.blocks:
-            loop_of[b] = f"L{r.iterations}{'a' if r.adaptive else ''}{'s' if r.share_weights else 'u'}"
+            loop_of[b] = f"L{r.iterations}{'g' if r.delta_gate else 'a' if r.adaptive else ''}{'s' if r.share_weights else 'u'}"
     lab = {}
     for nid in order:
         n = spec.node(nid)
@@ -159,7 +161,7 @@ def wl_distance(a: Counter, b: Counter) -> float:
 
 
 def mechanisms(f: dict) -> list[str]:
-    names = {"loops": "recurrence", "adaptive_loops": "adaptive halting", "shared_blocks": "weight sharing",
+    names = {"loops": "recurrence", "adaptive_loops": "adaptive halting", "gated_loops": "gated recurrence", "shared_blocks": "weight sharing",
              "multi_input_nodes": "branching/skips", "learned_merges": "learned merges",
              "attention_only": "attention-only blocks", "mlp_only": "MLP-only blocks",
              "distinct_hidden": "heterogeneous widths", "untied": "untied output"}
