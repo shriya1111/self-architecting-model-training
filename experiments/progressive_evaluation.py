@@ -48,6 +48,8 @@ class SearchConfig:
     confirm_second_seed: bool = True
     consolidation_margin: float = 0.10
     distill: bool = False
+    final_bench_limits: dict = field(default_factory=lambda: {"arc_easy": 500, "hellaswag": 500,
+                                                                "piqa": 500, "mmlu": 500})
     max_consolidation_tokens: Optional[int] = None  # cap (smoke tests); None = use the whole protected pot
     flops_seq_len: int = 1024              # sequence length used for every FLOP estimate
     ckpt_root: Optional[str] = None        # e.g. /vol/checkpoints when jobs run on Modal
@@ -1607,9 +1609,25 @@ class Search:
                 self.log(f"second seed skipped: {e}")
         return confirmed
 
-    def freeze(self) -> str:
-        """Stage 6: pick the winner, or keep the original architecture (negative result)."""
+    def freeze(self, winner: Optional[str] = None, reason: str = "") -> str:
+        """Stage 6: pick the winner, or keep the original architecture (negative result).
+
+        `winner` names a candidate chosen by the researcher (recorded with `reason`); it must be a
+        candidate validated across seeds, or "root" for the original architecture."""
         thr = self.state["threshold"]
+        if winner is not None:
+            w = self.archive.get(winner)
+            if winner != "root":
+                if not (w.status == "promoted" and w.evaluations.get("validated")):
+                    raise ValueError(f"{winner} is not a seed-validated candidate")
+                w.status, w.status_reason = "selected", f"chosen for final training: {reason}"
+                self.archive.put(w, "freeze")
+            self.log(f"frozen: {winner} ({reason})")
+            self.state["winner"] = winner
+            self.state["winner_reason"] = reason
+            self.ledger.advance_phase("frozen")
+            self._save_state()
+            return winner
         confirmed = [c for c in self.archive.all() if c.tier == "T3" and c.evaluations.get("T3_gap") is not None]
         if confirmed:
             # confirmation ran: only candidates whose advantage persisted are eligible
@@ -1699,8 +1717,11 @@ class Search:
                   "evolved_consolidated": self.state["consolidation"]["ckpt"]}
         res = {}
         for name, ck in models.items():
-            out = self.run("final_eval", {"job_id": f"final/{name}", "kind": "evaluate", "ckpt": ck, "test": True,
-                                          "benchmarks": benchmarks}, self.est_cost(0, 2))
+            job = {"job_id": f"final/{name}", "kind": "evaluate", "ckpt": ck, "test": True,
+                   "benchmarks": benchmarks}
+            if benchmarks and self.cfg.final_bench_limits:
+                job["bench_limits"] = self.cfg.final_bench_limits   # a fixed subset of each benchmark
+            out = self.run("final_eval", job, self.est_cost(0, 6 if benchmarks else 2))
             res[name] = {"test_loss": out["test"]["loss"], "test_stderr": out["test"]["stderr"],
                          "selection_metrics": out["metrics"], "benchmarks": out.get("benchmarks", {})}
         winner = self.archive.get(self.state["winner"])

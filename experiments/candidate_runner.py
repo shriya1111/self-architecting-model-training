@@ -205,7 +205,9 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             from transformers import AutoTokenizer
             from evaluation.benchmarks import run_suite
             tok = AutoTokenizer.from_pretrained(env.tokenizer)
-            out["benchmarks"] = run_suite(model, env.bench_dir, tok, env.device, env.bench_limits)
+            out["benchmarks"] = run_suite(model, env.bench_dir, tok, env.device,
+                                          job.get("bench_limits") or env.bench_limits,
+                                          only_limited=bool(job.get("bench_limits")))
         if job.get("telemetry"):
             out["telemetry"] = collect(model, streams["select"], device=env.device,
                                        seq_len=min(256, env.eval["seq_len"]))

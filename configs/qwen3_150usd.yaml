@@ -81,6 +81,7 @@ search:
   max_iterations: 6           # maximum passes for fixed or adaptive loops
   dim_multiple: 64
   confirm_top: 2
+  max_consolidation_tokens: 50000000   # final training kept short to finish within a day (about $2.5)
   replicate_seeds: 2          # promoted candidates are re-run on 2 more seeds / data windows
   storage_free_gib: 1024
   distill: false

@@ -329,6 +329,7 @@ def main(argv=None):
                              "baseline", "final", "report", "all"])
     ap.add_argument("--apply", action="store_true",
                     help="with --stage reconcile: correct unreconciled charges from Modal's bill")
+    ap.add_argument("--winner", help="with --stage freeze: the candidate chosen for final training (or root)")
     ap.add_argument("--from-pot", help="with --stage transfer: pot to take money from")
     ap.add_argument("--to-pot", help="with --stage transfer: pot to give it to")
     ap.add_argument("--amount", type=float, help="with --stage transfer: dollars to move")
@@ -415,7 +416,7 @@ def _run_stages(args, cfg, s):
         elif st == "confirm":
             s.confirm()
         elif st == "freeze":
-            print("winner:", s.freeze())
+            print("winner:", s.freeze(args.winner, args.reason) if args.winner else s.freeze())
         elif st == "consolidate":
             print(json.dumps(s.consolidate(), indent=1, default=str)[:2000])
         elif st == "baseline":
