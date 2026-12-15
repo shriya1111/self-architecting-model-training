@@ -575,13 +575,24 @@ The round ended when the architect's allowance ran out; exploration had $0.68 le
 - reserve $4
 - confirmation $15 and the protected pots untouched
 
-## 28. Next (waiting for your decision)
+## 29. Phase 2 (gated recurrence) and wrap-up
 
-Exploration is done. The next stages are confirmation, freezing, consolidation, the matched baseline and final evaluation; they use the confirmation ($15) and protected pots and have not been started.
+**Review of the Phase 2 branch** (written by another agent):
+- The gated-loop maths, the migration and the tests are correct.
+- **Fixed:** the zero-initialised gate now has its own learning rate (1e-3). At the shared rate for new parameters, Adam could have moved it by only about 0.04 within the run.
+- **Fixed:** every arm now records telemetry.
+- **Added:** the runner can run a subset of arms and milestones.
+- **Noted:** the adaptive replays' halting units can't move far from their starting bias at this learning rate, so they behave like fixed two-pass loops.
 
-**Choice for the freeze:**
-- **cand_061** and **cand_078** are validated against their parents but only on par with the original model.
-- Under the plan's rule, that means either:
-  - keep the original architecture and report a negative result for this budget, or
-  - carry cand_061 or cand_078 forward and say that it is on par, not better
-- More exploration would need more money from the reserve ($4 left) or the confirmation pot ($15), which is your decision.
+**Reconciliation:** before the run, Modal's bill was $42.27 against $45.23 in the ledger, so the ledger is conservative.
+
+**Shortened run** (at your request, to wrap up today): the original model and gates at blocks 14 and 12, at about 6.2M and 15.5M tokens, compute-matched. Total cost $2.33.
+- Both gates end within ±0.0003 of the original (block 14: −0.00005; block 12: +0.00011 at 15.5M).
+- That is far inside the seed noise of 0.0026, so neither is a replication lead.
+- The gates barely opened (RMS 0.02), and switching them off changes the loss by at most 0.0001.
+- They need 2.7% more inference FLOPs and run about 4% slower on the GPU.
+
+**Conclusion:** the mechanism is safe but unused at this scale. The full findings, budget and recommended direction are in `docs/final_report.md`.
+
+No architecture was frozen. The protected stages and $78 are untouched, and $12.67 of confirmation and $4 of reserve remain. Total spent: $47.56 of $150.
+
