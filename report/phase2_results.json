@@ -1,0 +1,116 @@
+{
+  "root": {
+    "rows": [
+      {
+        "tokens": 6193152,
+        "root_tokens": 6193152,
+        "compute_error": 0.0,
+        "loss": 2.3751796558499336,
+        "root_loss": 2.3751796558499336,
+        "gap": 0.0,
+        "retention_gap": 0.0
+      },
+      {
+        "tokens": 15499264,
+        "root_tokens": 15499264,
+        "compute_error": 0.0,
+        "loss": 2.3718184903264046,
+        "root_loss": 2.3718184903264046,
+        "gap": 0.0,
+        "retention_gap": 0.0
+      }
+    ],
+    "checkpoint": "/vol/checkpoints/phase2-v1/root-6327bc771a18",
+    "cost": 0.77388313359787,
+    "gate_rms": null,
+    "initial_loss": 2.398939862847328,
+    "pretrain_bench": {
+      "tokens_per_s": 142745.66636477696,
+      "ms_per_batch": 57.3887825012207,
+      "peak_mem_gb": 4.558495744,
+      "batch": 8,
+      "seq_len": 1024,
+      "device": "cuda"
+    },
+    "inference_ratio": 1.0,
+    "replication_lead": false
+  },
+  "gate-block_14": {
+    "rows": [
+      {
+        "tokens": 6029312,
+        "root_tokens": 6193152,
+        "compute_error": 5.418778566923521e-05,
+        "loss": 2.3754642233252525,
+        "root_loss": 2.3751796558499336,
+        "gap": 0.0002845674753189087,
+        "retention_gap": 0.00017333030700683594
+      },
+      {
+        "tokens": 15089664,
+        "root_tokens": 15499264,
+        "compute_error": 8.291440885921375e-05,
+        "loss": 2.3717664405703545,
+        "root_loss": 2.3718184903264046,
+        "gap": -5.204975605010986e-05,
+        "retention_gap": 7.659196853637695e-06
+      }
+    ],
+    "checkpoint": "/vol/checkpoints/phase2-v1/gate-block_14-4303859cdd72",
+    "cost": 0.7832946149957084,
+    "gate_rms": {
+      "loop_block_14": 0.020472034811973572
+    },
+    "initial_loss": 2.398939862847328,
+    "pretrain_bench": {
+      "tokens_per_s": 137277.7345006025,
+      "ms_per_batch": 59.674644470214844,
+      "peak_mem_gb": 4.592054272,
+      "batch": 8,
+      "seq_len": 1024,
+      "device": "cuda"
+    },
+    "inference_ratio": 1.0272295733233234,
+    "gate_off_minus_on": 0.00010729581117630005,
+    "replication_lead": false
+  },
+  "gate-block_12": {
+    "rows": [
+      {
+        "tokens": 6029312,
+        "root_tokens": 6193152,
+        "compute_error": 5.418778566923521e-05,
+        "loss": 2.3753650784492493,
+        "root_loss": 2.3751796558499336,
+        "gap": 0.0001854225993156433,
+        "retention_gap": 9.557604789733887e-05
+      },
+      {
+        "tokens": 15089664,
+        "root_tokens": 15499264,
+        "compute_error": 8.291440885921375e-05,
+        "loss": 2.3719326481223106,
+        "root_loss": 2.3718184903264046,
+        "gap": 0.0001141577959060669,
+        "retention_gap": -0.0002599060535430908
+      }
+    ],
+    "checkpoint": "/vol/checkpoints/phase2-v1/gate-block_12-676d63c3a565",
+    "cost": 0.7701316078619956,
+    "gate_rms": {
+      "loop_block_12": 0.020896460860967636
+    },
+    "initial_loss": 2.398939862847328,
+    "pretrain_bench": {
+      "tokens_per_s": 136953.58994921995,
+      "ms_per_batch": 59.81588363647461,
+      "peak_mem_gb": 4.592054272,
+      "batch": 8,
+      "seq_len": 1024,
+      "device": "cuda"
+    },
+    "inference_ratio": 1.0272295733233234,
+    "gate_off_minus_on": 2.031773328781128e-05,
+    "replication_lead": false
+  }
+}
