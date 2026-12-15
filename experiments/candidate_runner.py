@@ -301,6 +301,9 @@ def run_job(job: dict, env: RunnerEnv) -> dict:
             out["capabilities"] = run_suite(model, env.bench_dir, tok, env.device,
                                             job.get("bench_limits") or env.bench_limits,
                                             only_limited=bool(job.get("bench_limits")))
+        if model.delta_gates:
+            out["gate_rms"] = {k: float(v.detach().float().square().mean().sqrt())
+                               for k, v in model.delta_gates.items()}
         if job.get("out_ckpt") and not out.get("nonfinite"):
             save_checkpoint(job["out_ckpt"], spec, model.state_dict(),
                             opt if job.get("keep_optimizer", True) else None, env.store_dtype)

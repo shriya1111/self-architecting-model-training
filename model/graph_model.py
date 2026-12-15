@@ -100,9 +100,13 @@ class GraphModel(nn.Module):
                     self.edges[edge_key(s, c.to)] = Projection(spec.stream_dim(s), dst)
             self.merges[c.to] = Merge(c.merge, len(c.from_), dst, c.init_weights)
 
+        self.delta_gates = nn.ParameterDict()
         self.reinject = nn.ParameterDict()
         self.halting = nn.ModuleDict()
         for r in spec.recurrence:
+            if r.delta_gate:
+                d = spec.node(r.blocks[0]).hidden_dim
+                self.delta_gates[loop_key(r)] = nn.Parameter(torch.zeros(d))
             if r.reinject_input:
                 self.reinject[loop_key(r)] = nn.Parameter(torch.zeros(1))
             if r.adaptive:
@@ -214,6 +218,11 @@ class GraphModel(nn.Module):
                 for j, b in enumerate(loop.blocks):
                     inp = h if j == 0 else self._node_input(b, vals)
                     vals[b] = run(b, it, inp)
+                if it == 1 and loop.delta_gate:
+                    last_id = loop.blocks[-1]
+                    # h is the first pass. Blend only the second residual update.
+                    gate = self.delta_gates[key].to(h.dtype)
+                    vals[last_id] = h + gate * (vals[last_id] - h)
                 if probe is not None:
                     probe(loop.blocks[-1], it, "loop_iter_out", vals[loop.blocks[-1]])
                 if adaptive:

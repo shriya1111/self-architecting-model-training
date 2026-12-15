@@ -120,6 +120,10 @@ def estimate(spec: ArchitectureSpec, seq_len: int = 2048) -> Estimate:
     for r in spec.recurrence:
         if r.reinject_input:
             params += 1
+        if r.delta_gate:
+            d = spec.node(r.blocks[0]).hidden_dim
+            params += d
+            flops += 3 * d
         if r.adaptive:   # halting unit: Linear(d, 1), evaluated after every pass
             d = spec.node(r.blocks[-1]).hidden_dim
             params += d + 1
@@ -282,6 +286,9 @@ def validate(spec: ArchitectureSpec, limits: Optional[ResourceLimits] = None) ->
     # recurrence
     in_loop: dict[str, int] = {}
     for li, r in enumerate(spec.recurrence):
+        if r.delta_gate and (len(r.blocks) != 1 or r.iterations != 2 or r.adaptive
+                             or r.reinject_input or not r.share_weights):
+            raise SpecError("delta_gate requires one shared block, two fixed passes, no reinjection")
         if r.iterations > limits.max_iterations:
             raise SpecError(f"loop {r.blocks} has {r.iterations} iterations > limit {limits.max_iterations}")
         for b in r.blocks:

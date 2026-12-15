@@ -76,6 +76,7 @@ class RecurrenceSpec(BaseModel):
     iterations: int = Field(ge=1, le=MAX_ITERATIONS_HARD_CAP)
     share_weights: bool = True
     reinject_input: bool = False
+    delta_gate: bool = False
     # Adaptive recurrence (learned halting, Graves-style ACT): per token, a halting unit after
     # each pass decides how much weight that pass's output gets; `iterations` is the maximum.
     adaptive: bool = False
@@ -162,6 +163,9 @@ class ArchitectureSpec(BaseModel):
                 c.pop("projection", None)
             if c.get("merge") == "add":
                 c.pop("merge", None)
+        for loop in d.get("recurrence", []):
+            if not loop.get("delta_gate"):
+                loop.pop("delta_gate", None)  # preserve archived fingerprints
         if not d.get("feedback"):   # keeps specs (and fingerprints) of feedback-free graphs unchanged
             d.pop("feedback", None)
         return d

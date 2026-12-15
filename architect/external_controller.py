@@ -48,6 +48,9 @@ Rules:
   same tokens, and also against a control given the same training compute, and against the
   original model; knowledge retention must not regress. Bigger or more compute is not
   automatically better. NO_CHANGE is a valid answer.
+- add_loop with delta_gate=true uses ONE shared block, iterations=2, no adaptive halting or
+  reinjection. For y=F(x) it returns y + g * (F(y)-y), with a zero-initialized vector g.
+  Both passes cost compute. Predict a measurable gain over the unchanged model.
 - Dynamic computation is available: add_loop(adaptive=true) or make_loop_adaptive lets each token
   learn how many passes to take (learned halting with a small ponder cost).
 - Research targets (goals, not hard thresholds), measured cumulatively against the unchanged model
@@ -132,7 +135,7 @@ def block_table(spec: ArchitectureSpec) -> list[str]:
 def graph_extras(spec: ArchitectureSpec) -> dict:
     """What the block table does not show: loops, feedback and the output (the full spec is not sent)."""
     return {"loops": [{"blocks": r.blocks, "iterations": r.iterations, "share_weights": r.share_weights,
-                       "reinject_input": r.reinject_input, "adaptive": r.adaptive} for r in spec.recurrence],
+                       "reinject_input": r.reinject_input, "adaptive": r.adaptive, "delta_gate": r.delta_gate} for r in spec.recurrence],
             "feedback": [f.model_dump() for f in spec.feedback],
             "output": spec.output.model_dump(), "embedding_dim": spec.embedding.dim}
 

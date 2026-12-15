@@ -204,14 +204,14 @@ def make_loop_adaptive(spec, sd, first_block: str, iterations: Optional[int] = N
 
 
 def add_loop(spec, sd, blocks: list[str], iterations: int, share_weights: bool = True,
-             reinject_input: bool = False, seed: int = 0, adaptive: bool = False) -> MigrationResult:
+             reinject_input: bool = False, seed: int = 0, adaptive: bool = False, delta_gate: bool = False) -> MigrationResult:
     from model.architecture_spec import RecurrenceSpec
     new = spec.copy_spec()
     for b in blocks:
         if new.loop_of(b):
             raise ValueError(f"{b} is already in a loop")
     r = RecurrenceSpec(blocks=list(blocks), iterations=iterations, share_weights=share_weights,
-                       reinject_input=reinject_input, adaptive=adaptive)
+                       reinject_input=reinject_input, adaptive=adaptive, delta_gate=delta_gate)
     new.recurrence.append(r)
     overrides = {}
     if not share_weights:
@@ -221,7 +221,7 @@ def add_loop(spec, sd, blocks: list[str], iterations: int, share_weights: bool =
                     if k.startswith(f"blocks.{b}."):
                         overrides[f"blocks.{b}__it{it}." + k[len(f'blocks.{b}.'):]] = v
     out, _ = _assemble(new, sd, overrides=overrides, seed=seed)
-    label = "exact" if iterations == 1 else "approximate"
+    label = "exact" if iterations == 1 or delta_gate else "approximate"
     return MigrationResult(new, out, label,
                            [f"loop over {blocks} x{iterations} (share_weights={share_weights}, "
                             f"reinject={reinject_input}, adaptive={adaptive}) reusing pretrained weights"])

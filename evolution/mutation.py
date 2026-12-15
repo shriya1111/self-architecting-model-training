@@ -21,7 +21,7 @@ OPS: dict[str, tuple[tuple, tuple, str]] = {
     "duplicate_block": (("node", "id"), (), "insert a copy of a block right after it"),
     "swap_blocks": (("a", "b"), (), "reorder a sequential pair a->b into b->a"),
     "set_hidden_dim": (("nodes", "dim"), ("keep_idx",), "give a set of nodes (same current width) a new residual width; projections are added at the boundaries"),
-    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input", "adaptive"), "run a contiguous chain of blocks repeatedly (iterations = maximum; adaptive=true lets each token learn how many passes to use); blocks inside may also take side inputs computed before the loop"),
+    "add_loop": (("blocks", "iterations"), ("share_weights", "reinject_input", "adaptive", "delta_gate"), "run a contiguous chain of blocks repeatedly (iterations = maximum; adaptive=true lets each token learn how many passes to use); blocks inside may also take side inputs computed before the loop"),
     "make_loop_adaptive": (("first_block",), ("iterations", "halt_threshold", "ponder_cost"), "turn an existing loop into an adaptive one: per-token learned halting, input-dependent number of passes (iterations = maximum)"),
     "set_loop_iterations": (("first_block", "iterations"), (), "change a loop's iteration count"),
     "remove_loop": (("first_block",), (), "remove a loop"),
@@ -106,6 +106,8 @@ def describe_op(op: dict) -> str:
         sh = "shared weights" if g("share_weights", True) else "separate weights per pass"
         ri = ", re-injecting the loop input" if g("reinject_input") else ""
         ad = ", adaptive halting" if g("adaptive") else ""
+        if g("delta_gate"):
+            ad += ", gated second residual"
         return f"run {' -> '.join(g('blocks') or [])} up to {g('iterations')} times ({sh}{ri}{ad})"
     if n == "make_loop_adaptive":
         mx = f" (up to {g('iterations')} passes)" if g("iterations") else ""
@@ -186,7 +188,8 @@ def apply_op(spec: ArchitectureSpec, sd: dict, op: dict[str, Any], seed: int = 0
         return W.change_hidden_dim(spec, sd, op["nodes"], int(op["dim"]), keep_idx=op.get("keep_idx"))
     if n == "add_loop":
         return L.add_loop(spec, sd, op["blocks"], int(op["iterations"]), bool(op.get("share_weights", True)),
-                          bool(op.get("reinject_input", False)), seed=seed, adaptive=bool(op.get("adaptive", False)))
+                          bool(op.get("reinject_input", False)), seed=seed, adaptive=bool(op.get("adaptive", False)),
+                          delta_gate=bool(op.get("delta_gate", False)))
     if n == "make_loop_adaptive":
         return L.make_loop_adaptive(spec, sd, op["first_block"], op.get("iterations"),
                                     float(op.get("halt_threshold", 0.99)), float(op.get("ponder_cost", 0.001)),
