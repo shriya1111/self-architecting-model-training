@@ -1,9 +1,14 @@
 # Final report: evolving the architecture of Qwen3-0.6B-Base on a $150 budget
 
-Status: wrapped up on 2026-12-15. No architecture was frozen; the protected stages (consolidation,
-matched baseline, final test-set evaluation) were not run and their $78 is unspent.
+Status: completed on 2026-12-15. cand_078 was frozen, given final training, compared with a
+FLOP-matched unchanged Qwen3 and evaluated on the held-out test split.
 
 ## Answer
+
+**Negative result.** The evolved architecture (cand_078: Qwen3 plus learned self-feedback on block 14)
+matched, but did not beat, an unchanged Qwen3 trained with the same compute: held-out test loss
+2.5188 vs 2.5178 (+0.0010, far inside the ±0.042 standard error), at 3.4% more inference compute.
+Both beat the original checkpoint (2.5362) only because of the extra training.
 
 No evolved architecture beat the original Qwen3-0.6B-Base under a fair comparison (the same
 training compute and data, measured against the unchanged model). Two candidates were validated
@@ -63,6 +68,33 @@ mechanism also came out on par with the original, at 2.7% more inference FLOPs.
    mostly refuted (6 held, 11 refuted, 5 untested in the first round), which is itself useful signal.
 7. **One seed is not enough.** cand_037 cleared the threshold on one window and vanished on two more.
 
+## Final training and held-out test
+
+**Choice.** Among the two seed-validated candidates, cand_078 was frozen because it carries a genuinely new
+mechanism found by the search (self-feedback y = f(x + g(y)) on block 14, g starting at zero); cand_061 is the
+original plus one zero-initialised skip. Both were on par with the original before final training, so neither
+was a stronger performer; novelty decided.
+
+**Protocol.** cand_078 (after its 12.1M-token lineage) was trained for 50M more tokens. The baseline, the
+unchanged Qwen3 from the original checkpoint, was trained for 64.2M tokens so that its training FLOPs equal
+the winner's lineage plus final training (2.52e17 each). All three models were then evaluated on the held-out
+test split (never used for selection, 1M tokens) and on fixed 500-item subsets of ARC-Easy, HellaSwag and MMLU
+(PIQA data was not available). Final training was capped at 50M tokens to finish within a day, rather than
+the ~630M the protected pot would have paid for.
+
+| Model | Test loss (± s.e.) | Validation loss | Retention loss | ARC-Easy | HellaSwag | MMLU | Params | Inference FLOPs/token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Original Qwen3-0.6B-Base | 2.5362 ± 0.041 | 2.3989 | 2.7222 | 56.6% | 49.6% | 51.8% | 596.0M | 1.309e9 |
+| Unchanged Qwen3, FLOP-matched training | 2.5178 ± 0.042 | 2.3633 | 2.7132 | 62.6% | 48.2% | 48.6% | 596.0M | 1.309e9 |
+| Evolved cand_078, final training | 2.5188 ± 0.042 | 2.3644 | 2.7146 | 62.2% | 48.4% | 51.0% | 600.8M | 1.354e9 (+3.4%) |
+
+Benchmark accuracies on 500 items carry about ±2.2 points of standard error, so none of the benchmark
+differences between the two trained models is meaningful (MMLU 51.0% vs 48.6% is about one standard error of
+the difference). Against the research targets: loss at matched compute is +0.04%, not −5%; inference compute is
++3.4%, not −20%.
+
+Cost of these stages: final training $2.41, matched baseline $2.94, final evaluation $0.52.
+
 ## Phase 2: gated recurrence
 
 A pretrained block F runs twice and the second pass is blended in per channel:
@@ -89,8 +121,8 @@ retention) but at this training length it buys nothing for its 2.7% extra comput
 
 ## Budget
 
-Total spent (ledger): $47.56 of $150. Modal's own bill was $42.27 just before Phase 2 (ledger $45.23
-then), so the ledger runs about $3 high.
+Total spent (ledger): $53.44 of $150. Modal's own bill was $42.27 just before Phase 2 (ledger $45.23
+then), so the ledger runs about $3 high. $96.56 is unspent.
 
 | Pot | Allocated | Spent | Left |
 | --- | --- | --- | --- |
@@ -99,9 +131,9 @@ then), so the ledger runs about $3 high.
 | Calibration | $5 | $1.12 | $3.88 |
 | Storage | $3 | $0.20 | $2.80 |
 | Confirmation | $15 | $2.33 (Phase 2) | $12.67 |
-| Consolidation (protected) | $35 | $0 | $35 |
-| Matched baseline (protected) | $35 | $0 | $35 |
-| Final evaluation (protected) | $8 | $0 | $8 |
+| Consolidation (protected) | $35 | $2.41 | $32.59 |
+| Matched baseline (protected) | $35 | $2.94 | $32.06 |
+| Final evaluation (protected) | $8 | $0.52 | $7.48 |
 | Reserve | $4 | $0 | $4 |
 
 ## Recommended next direction
@@ -120,4 +152,5 @@ then), so the ledger runs about $3 high.
 - `progress.md`: step-by-step log of all work and fixes
 - `report/evolution_report.html`, `report/architect_actions.md`: per-candidate details
 - `docs/mechanisms.md`: supported mechanisms and needed extensions
-- `docs/phase2.md`, `runs/qwen3_150usd/phase2.json` (on the MacBook): Phase 2 runner and raw results
+- `docs/phase2.md`, `report/phase2_results.json`: Phase 2 runner and raw results
+- `report/final_results.json`: final training, baseline and held-out test results

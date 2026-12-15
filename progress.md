@@ -596,3 +596,30 @@ The round ended when the architect's allowance ran out; exploration had $0.68 le
 
 No architecture was frozen. The protected stages and $78 are untouched, and $12.67 of confirmation and $4 of reserve remain. Total spent: $47.56 of $150.
 
+
+## 30. Final training and held-out test (research complete)
+
+**Freeze:** cand_078 was chosen and frozen: Qwen3 plus self-feedback on block 14, the most novel seed-validated architecture.
+
+**New command options:**
+- `--stage freeze --winner` records a winner chosen by the researcher, with a reason.
+- Final training is capped at 50M tokens.
+- Final benchmarks run fixed 500-item subsets.
+
+**Final training:** 50.0M tokens, $2.41.
+
+**Matched baseline:** the unchanged Qwen3 trained 64.2M tokens, so training FLOPs are equal at 2.52e17; $2.94.
+
+**Held-out test loss:**
+
+| Model | Test loss |
+|---|---|
+| Original | 2.5362 |
+| Matched baseline | 2.5178 |
+| Evolved cand_078 | 2.5188 (+0.0010 vs baseline; s.e. 0.042) |
+
+ARC-Easy, HellaSwag and MMLU (500 items each) show no meaningful difference between the two trained models. Inference compute is +3.4%.
+
+**Conclusion:** negative result. The evolved architecture is on par with a compute-matched fixed architecture, and neither research target was reached.
+
+**Total spent:** $53.44 of $150. Details are in `docs/final_report.md`.
