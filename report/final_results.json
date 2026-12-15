@@ -1,0 +1,144 @@
+{
+ "winner": "cand_078",
+ "winner_reason": "most novel seed-validated architecture (self-feedback on block 14); on par with the original before final training",
+ "consolidation": {
+  "tokens": 50003968,
+  "flops": 2.031908311447634e+17,
+  "cost": 2.4121585655885123,
+  "metrics": {
+   "val_loss": 2.364453040063381,
+   "val_stderr": 0.10177545994520187,
+   "retention_loss": 2.714615374803543,
+   "domain_general": 2.7525628209114075,
+   "domain_math": 1.6639165133237839,
+   "domain_science": 1.7641780972480774,
+   "eval_seconds": 7.329307317733765,
+   "tokens": 50003968
+  },
+  "plan": {
+   "consolidation_dollars": 30.912304790760317,
+   "consolidation_tokens": 632065490
+  },
+  "lineage": {
+   "tokens": 12058624.0,
+   "flops": 4.882952291667149e+16,
+   "cost": 2.155280581742191,
+   "candidates": [
+    "cand_071",
+    "cand_078",
+    "root"
+   ]
+  },
+  "ckpt": "/vol/checkpoints/final"
+ },
+ "baseline": {
+  "tokens": 64159744,
+  "flops": 2.5203409258807296e+17,
+  "cost": 2.9442612558349803,
+  "metrics": {
+   "val_loss": 2.363297462463379,
+   "val_stderr": 0.10193132609128952,
+   "retention_loss": 2.713250905275345,
+   "domain_general": 2.7507598996162415,
+   "domain_math": 1.6624316573143005,
+   "domain_science": 1.7623678147792816,
+   "eval_seconds": 7.283809423446655,
+   "tokens": 64159744
+  },
+  "target_flops": 2.5202035406143488e+17,
+  "ckpt": "/vol/checkpoints/baseline",
+  "stopped_early": false
+ },
+ "final": {
+  "original_qwen": {
+   "test_loss": 2.536244885995984,
+   "test_stderr": 0.04090232029557228,
+   "selection_metrics": {
+    "val_loss": 2.398939862847328,
+    "val_stderr": 0.09621869772672653,
+    "retention_loss": 2.72220316529274,
+    "domain_general": 2.758650243282318,
+    "domain_math": 1.6800884157419205,
+    "domain_science": 2.033419370651245,
+    "eval_seconds": 7.513289451599121
+   },
+   "benchmarks": {
+    "arc_easy": 0.566,
+    "hellaswag": 0.496,
+    "mmlu": 0.518
+   }
+  },
+  "fixed_architecture_baseline": {
+   "test_loss": 2.51776310428977,
+   "test_stderr": 0.04233985021710396,
+   "selection_metrics": {
+    "val_loss": 2.3633108884096146,
+    "val_stderr": 0.10189437866210938,
+    "retention_loss": 2.713183969259262,
+    "domain_general": 2.75091689825058,
+    "domain_math": 1.6624493896961212,
+    "domain_science": 1.76230588555336,
+    "eval_seconds": 6.651880741119385
+   },
+   "benchmarks": {
+    "arc_easy": 0.626,
+    "hellaswag": 0.482,
+    "mmlu": 0.486
+   }
+  },
+  "evolved_consolidated": {
+   "test_loss": 2.518777070567012,
+   "test_stderr": 0.042358167469501495,
+   "selection_metrics": {
+    "val_loss": 2.364370286464691,
+    "val_stderr": 0.10181722790002823,
+    "retention_loss": 2.7145735919475555,
+    "domain_general": 2.7524300813674927,
+    "domain_math": 1.6638473123311996,
+    "domain_science": 1.7643045336008072,
+    "eval_seconds": 6.868715286254883
+   },
+   "benchmarks": {
+    "arc_easy": 0.622,
+    "hellaswag": 0.484,
+    "mmlu": 0.51
+   }
+  },
+  "_meta": {
+   "winner": "cand_078",
+   "winner_params": 600769536,
+   "winner_inference_flops_per_token": 1354498048.0,
+   "root_inference_flops_per_token": 1309409280.0,
+   "winner_lineage": {
+    "tokens": 12058624.0,
+    "flops": 4.882952291667149e+16,
+    "cost": 2.155280581742191,
+    "candidates": [
+     "cand_071",
+     "cand_078",
+     "root"
+    ]
+   },
+   "search_overhead_not_on_lineage": {
+    "tokens": 285294592.0,
+    "flops": 1.152579761105535e+18,
+    "cost": 32.18282564343854
+   },
+   "pareto_front": [
+    "root",
+    "cand_024",
+    "cand_028",
+    "cand_037",
+    "cand_039",
+    "cand_043",
+    "cand_045",
+    "cand_054",
+    "cand_061",
+    "cand_065",
+    "cand_073",
+    "cand_078"
+   ],
+   "source": "measured"
+  }
+ }
+}

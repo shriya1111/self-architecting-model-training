@@ -1,8 +1,8 @@
 # What the architect did
 
-Generated 2026-12-13 21:34 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
+Generated 2026-12-14 20:11 from the experiment archive. Screening threshold 0.0038; gap = candidate loss − control loss (negative is better).
 
-Spent $45.23 of $150.
+Spent $53.44 of $150.
 
 ## Novelty versus performance (Pareto frontier marked)
 
@@ -127,7 +127,7 @@ Gap = vs its own control; *cumulative* = vs the original Qwen3 and vs the unchan
 | cand_075 | replace the whole graph with a new architecture | branching/skips, learned merges, heterogeneous widths | 0.29 | 3 | 100.0% | — | — | — | — | — | — |
 | cand_076 | self-feedback on block_12: new mlp block block_12_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | heterogeneous widths | 0.26 | 3 | 103.3% | +0.0001 | — | +0.0795 | +4.06% | — | rejected |
 | cand_077 | add a parallel mlp branch block_10a from block_10 into block_12, width 1024, MLP 1536 (starts with zero weight) | heterogeneous widths | 0.26 | 3 | 100.9% | +0.0001 | — | +0.0795 | +4.06% | — | rejected |
-| cand_078 | remove the loop starting at block_14; self-feedback on block_14: new mlp block block_14_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | MLP-only blocks | 0.14 | 2 | 100.7% | -0.0063 | -0.0063 | -0.0242 | +0.03% | — | validated_winner |
+| cand_078 | remove the loop starting at block_14; self-feedback on block_14: new mlp block block_14_feedback, MLP 1536 reads its output and feeds the change back into its input, 2 passes (starts at zero) | MLP-only blocks | 0.14 | 2 | 100.7% | -0.0063 | +0.0012 | -0.0242 | +0.03% | — | validated_winner |
 | cand_079 | add a parallel mlp branch block_12a from block_12 into block_13, width 1024, MLP 1536 (starts with zero weight) | recurrence, adaptive halting | 0.18 | 2 | 100.7% | -0.0001 | — | -0.0119 | +0.48% | — | rejected |
 | cand_080 | set the MLP of block_27 to 2048 neurons; change the residual width of block_12 to 1536 | recurrence, adaptive halting, heterogeneous widths | 0.28 | 2 | 101.2% | +0.0282 | — | +0.0164 | +1.67% | — | rejected |
 | cand_081 | replace the whole graph with a new architecture | MLP-only blocks, heterogeneous widths | 0.41 | 2 | 111.0% | +0.2030 | — | +0.1912 | +9.04% | — | rejected |
@@ -1435,7 +1435,7 @@ nodes.1.inputs
 - *How the operation implements it:* 1. Remove the loop over block_14. 2. Add a self-feedback block (block_14_feedback) that reads the output of block_14 and feeds it back into its input, allowing iterative refinement.
 - *Prediction:* gap_B < -0.005; validates if: The feedback mechanism improves performance and reduces validation loss.; invalidates if: The feedback mechanism does not improve performance or degrades it further.
 - *Do the results support the reasoning?:* yes — evidence: 3 of 3 cited numbers verified; supported: gap_B = -0.0063 (predicted < -0.0050); predicted gap at B -0.0050, measured -0.0063
-- **Outcome:** cand_078: promoted; latest gap -0.0063 at C — improved (decision): validated across seeds
+- **Outcome:** cand_078: selected; latest gap +0.0012 at C — improved (decision): validated across seeds
 
 **Proposal 2** (modify)
 - add a parallel mlp branch block_12a from block_12 into block_13, width 1024, MLP 1536 (starts with zero weight)
@@ -3797,7 +3797,7 @@ Seed gaps at C: -0.0071, -0.0075, -0.0072 — validated
 | | |
 |---|---|
 | Parent | cand_071 |
-| Status | promoted — beats control by 0.0063 at C (threshold 0.0038); validated across 3 seeds |
+| Status | selected — chosen for final training: most novel seed-validated architecture (self-feedback on block 14); on par with the original before final training |
 | Weight migration | approximate |
 | Parameters | 600,769,536 (+0.8% vs original) |
 | Inference FLOPs/token | 1.354 G (+0.7% vs parent) |
@@ -3820,7 +3820,7 @@ Seed gaps at C: -0.0071, -0.0075, -0.0072 — validated
 |---|---|---|---|---|---|
 | A: right after the change | 2.3864 | 2.3856 | +0.0007 | — | — |
 | B: after short healing | 2.3809 | 2.3872 | -0.0063 | -0.0063 | -0.0180 |
-| C: after extended training | 2.3747 | 2.3811 | -0.0063 | -0.0064 | -0.0242 |
+| C: after extended training | 2.3645 | 2.3633 | +0.0012 | -0.0064 | -0.0242 |
 
 Seed gaps at C: -0.0063, -0.0060, -0.0060 — validated
 
@@ -4035,7 +4035,7 @@ Seed gaps at C: -0.0063, -0.0060, -0.0060 — validated
 | Novelty | 0.351 vs original (mechanisms 0.2789, topology 0.4225; active mechanisms only) |
 | Lineage depth | 4 generations, 11 accumulated changes |
 | Cumulative | vs original +0.0910; vs unchanged model on the lineage's compute +0.1104 (+4.64%); inference FLOPs +3.0% vs original |
-| Mechanism activity | merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01, loop:block_12=1.00 |
+| Mechanism activity | loop:block_12=1.00, merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01 |
 
 | Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
 |---|---|---|---|---|---|
@@ -4078,7 +4078,7 @@ Seed gaps at C: -0.0063, -0.0060, -0.0060 — validated
 | Novelty | 0.429 vs original (mechanisms 0.4194, topology 0.4384; active mechanisms only) |
 | Lineage depth | 4 generations, 12 accumulated changes |
 | Cumulative | vs original +0.0895; vs unchanged model on the lineage's compute +0.1091 (+4.58%); inference FLOPs +9.6% vs original |
-| Mechanism activity | merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01, loop:block_12=1.00, feedback:block_12=0.04 |
+| Mechanism activity | feedback:block_12=0.04, loop:block_12=1.00, merge:block_12:block_10=0.01, merge:block_12:block_10a=0.01 |
 
 | Point | Candidate loss | Control loss | Gap (matched tokens) | Gap (matched compute) | vs original |
 |---|---|---|---|---|---|
